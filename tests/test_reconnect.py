@@ -124,8 +124,8 @@ def test_authentication_failure_stops_the_budget_immediately():
     assert len(connects) == 1
 
 
-def test_deliberate_stalls_do_not_consume_the_reconnect_budget(monkeypatch):
-    """取信超时后的重建连接不烧 5 次预算，也不做抖动退避（规格 §5.7.9）。"""
+def test_deliberate_timeouts_do_not_consume_the_reconnect_budget(monkeypatch):
+    """单封取信超时后的重建连接不烧 5 次预算，也不做抖动退避（ADR 0018）。"""
     waits = []
     monkeypatch.setattr(core, "_wait_before_reconnect",
                         lambda delay, should_stop: waits.append(delay) or False)
@@ -135,7 +135,7 @@ def test_deliberate_stalls_do_not_consume_the_reconnect_budget(monkeypatch):
     def op(_conn):
         calls.append(1)
         if len(calls) <= 6:
-            raise core.BatchStalled("body fetch timed out")
+            raise core.FetchTimedOut("single message fetch timed out")
         return "ok"
 
     stats = core.ReconnectStats()
@@ -147,7 +147,7 @@ def test_deliberate_stalls_do_not_consume_the_reconnect_budget(monkeypatch):
     assert waits == [0.0] * 6                # 超时已耗掉整个读超时，不再叠加退避
 
 
-def test_a_stall_neither_resets_nor_spends_the_genuine_failure_budget(monkeypatch):
+def test_a_timeout_neither_resets_nor_spends_the_genuine_failure_budget(monkeypatch):
     """4 次真实断线后再超时：既有计数保留、超时不占名额，随后仍只有 1 次真实重试。"""
     waits = []
     backs = []
@@ -155,7 +155,7 @@ def test_a_stall_neither_resets_nor_spends_the_genuine_failure_budget(monkeypatc
                         lambda delay, should_stop: waits.append(delay) or False)
     monkeypatch.setattr(core.random, "uniform", lambda _low, high: high)
     outcomes: list[object] = [imaplib.IMAP4.abort("socket error: EOF")] * 4
-    outcomes.append(core.BatchStalled("body fetch timed out"))
+    outcomes.append(core.FetchTimedOut("single message fetch timed out"))
     outcomes += [imaplib.IMAP4.abort("socket error: EOF")] * 2
 
     def op(_conn):
@@ -379,7 +379,7 @@ def test_download_resumes_after_abort_without_rewriting(tmp_path):
 
     def drop_on_second_body(_server, uids):
         body_calls.append(list(uids))
-        if len(body_calls) == 2:             # 第一批 64 封写完后、第二批取信时断线
+        if len(body_calls) == 2:             # 第一封写完后、取第二封时断线
             raise imaplib.IMAP4.abort("socket error: EOF")
 
     for server in (server1, server2):
@@ -403,8 +403,8 @@ def test_download_resumes_after_abort_without_rewriting(tmp_path):
         rescan=lambda conn: core.scan_folder(conn, "INBOX", True, quiet=True, log=log),
         should_stop=None, log=log)
     assert live is server2
-    assert attempts == [list(range(1, 67)), [65, 66]]  # 第二次只剩断线时未写的两封
-    assert server2.body_fetches == [[65, 66]]  # 重连后重新 SELECT，只请求剩余两封
+    assert attempts == [list(range(1, 67)), list(range(2, 67))]  # 第二次只剩断线时未写的 65 封
+    assert server2.body_fetches == [[uid] for uid in range(2, 67)]  # 重连后重新 SELECT，逐封只请求剩余的
     assert progress.backed == 66
     assert len(written) == 66
     box = core.mailbox.mbox(tmp_path / "INBOX.mbox")
@@ -416,7 +416,7 @@ def test_download_resumes_after_abort_without_rewriting(tmp_path):
 
 
 def test_download_resumes_after_a_body_timeout_without_failing_the_folder(tmp_path):
-    """一批取信超时：对半缩小重取，单独取仍超时那封记 timeout 跳过，其余写完（规格 §5.7.9）。"""
+    """一封取信超时：该封记 timeout 并本轮跳过，重建连接后其余邮件照常写完（ADR 0018）。"""
     log = NullLog()
     raws = {uid: _raw(uid) for uid in range(1, 4)}
     server1, server2 = UidFetchServer(dict(raws)), UidFetchServer(dict(raws))
@@ -430,7 +430,6 @@ def test_download_resumes_after_a_body_timeout_without_failing_the_folder(tmp_pa
     state = core.FolderDownloadState(scan, core.pending_messages(scan.messages, {}, None))
     written: set[str] = set()
     progress = core.DownloadProgress()
-    stall = core.BatchStall()
     stats = core.ReconnectStats()
     attempts = []
 
@@ -438,7 +437,7 @@ def test_download_resumes_after_a_body_timeout_without_failing_the_folder(tmp_pa
         attempts.append(sorted(uid for uid, _size in messages.values()))
         core.download_messages(conn, "INBOX.mbox", messages, overwrite_now, True, False,
                                tmp_path, False, quiet=True, log=log,
-                               written=written, progress=progress, stall=stall)
+                               written=written, progress=progress)
 
     live, _state = core.download_folder_with_reconnect(
         server1, lambda: server2, state, foldername="INBOX", display="INBOX",
@@ -447,14 +446,14 @@ def test_download_resumes_after_a_body_timeout_without_failing_the_folder(tmp_pa
         should_stop=None, log=log, stats=stats)
 
     assert live is server2
-    assert attempts == [[1, 2, 3], [1, 2, 3], [1, 2, 3], [2, 3]]   # 第三轮写出 1，最后一轮只剩没写的 2、3
-    assert server1.body_fetches == [[1, 2, 3]]
-    assert server2.body_fetches == [[1, 2], [1], [2], [3]]         # 3 封 → 2 封 → 单封
+    assert attempts == [[1, 2, 3], [2, 3]]   # 重连后拿到「未写」的 2、3，其中 2 已放弃、不再请求
+    assert server1.body_fetches == [[1], [2]]
+    assert server2.body_fetches == [[3]]
     assert written == {"<m1@x>", "<m3@x>"}
     assert progress.backed == 2
     assert (progress.fetch_failed, progress.fetch_failed_timeout) == (1, 1)
-    assert stall.skipped == {"<m2@x>"}
-    assert (stats.attempts, stats.successes, stats.exhausted) == (3, 3, False)
+    assert progress.gave_up == {"<m2@x>"}
+    assert (stats.attempts, stats.successes, stats.exhausted) == (1, 1, False)
 
 
 def test_uidvalidity_change_rescans_once_reuses_local_and_subtracts_written():

@@ -1,6 +1,6 @@
 # ADR 0015：正文批次载荷提高到 64 封 / 32 MiB
 
-Status: accepted
+Status: superseded（被 ADR 0018 取代——正文改回逐封取信，不再有批次）
 
 Related: [备份吞吐实现规格](../specs/backup-throughput.md) · [README Fork Notes](../../README.md#what-changed-in-160-fork)
 

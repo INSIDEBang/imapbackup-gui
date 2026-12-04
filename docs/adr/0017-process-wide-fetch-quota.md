@@ -1,6 +1,6 @@
 # ADR 0017：进程内共享取信字节额度
 
-Status: accepted
+Status: superseded（被 ADR 0018 取代——逐封取信后每账户在途最多一封，不再需要进程内额度）
 
 Related: [备份吞吐实现规格](../specs/backup-throughput.md) · [README Fork Notes](../../README.md#what-changed-in-160-fork)
 

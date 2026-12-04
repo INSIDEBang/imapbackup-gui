@@ -1,6 +1,6 @@
 # ADR 0016：正文取信超时按对半缩小批次重取
 
-Status: accepted
+Status: superseded（被 ADR 0018 取代——正文改回逐封取信，不再缩批）
 
 Related: [备份吞吐实现规格](../specs/backup-throughput.md) · [README Fork Notes](../../README.md#what-changed-in-160-fork)
 

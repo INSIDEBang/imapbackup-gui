@@ -4,6 +4,6 @@
     // `basedpyright --pythonversion 3.8 imapbackup38.py` 单独跑（pyright 不支持按文件设版本）。
     "include": ["imapbackup_gui.py", "imapbackup_tray.py", "imapbackup312.py", "tests"],
     "exclude": ["imapbackup.py", "imapbackup38.py", "**/__pycache__", "build", "dist", ".scratch", ".venv"],
-    "pythonVersion": "3.12",
+    "pythonVersion": "3.14",
     "typeCheckingMode": "standard"
 }

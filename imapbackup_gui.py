@@ -647,7 +647,7 @@ def _format_eta(seconds: float) -> str:
     return f"{minutes // 60} 小时 {minutes % 60} 分钟"
 
 
-SPEED_WINDOW_S = 120.0   # 速率/ETA 的读数窗：要宽到能跨过一批下载之间的空档，否则整窗只剩零星样本
+SPEED_WINDOW_S = 120.0   # 速率/ETA 的读数窗：要宽到能跨过大邮件下载期间的空档，否则整窗只剩零星样本
 
 
 class SpeedTracker:
@@ -708,10 +708,10 @@ def account_rates(state: dict, now: float) -> tuple[float, float, float | None] 
 
 # ---------------------------------------------------------------- 诊断采样（规格 §7）
 
-DIAG_SCHEMA_VERSION = 2
+DIAG_SCHEMA_VERSION = 3
 DIAG_APP_NAME = "imapbackup-gui"
 DIAG_SAMPLE_INTERVAL_S = 10.0   # 每个活动账户的 sample 间隔；phase 行写出后重新计时
-DIAG_BATCH_WINDOW_S = 10.0      # fetch_ms_avg/p95 只统计最近这么久完成的批次
+DIAG_FETCH_WINDOW_S = 10.0      # fetch_ms_avg/p95 只统计最近这么久完成的单封取信
 DIAG_RETENTION_DAYS = 14        # 诊断文件保留天数：日期早于它的 diag-*.jsonl 被清理
 DIAG_FILE_RE = re.compile(r"diag-(\d{4}-\d{2}-\d{2})\.jsonl")
 DIAG_REASONS = frozenset({"abort", "oserror", "bye"})   # reconnect_reason 只认核心的三个类别
@@ -721,9 +721,8 @@ DIAG_FIELDS = (
     "ts", "schema", "app", "run", "event", "account", "host", "folder", "phase",
     "done_msgs", "done_bytes", "pending_msgs", "pending_bytes",
     "rate_msgs_per_min", "rate_bytes_per_s", "eta_s",
-    "batch_msgs", "batch_bytes", "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
-    "inflight_msgs", "inflight_bytes", "inflight_elapsed_s",
-    "quota_wait_s",
+    "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
+    "inflight_bytes", "inflight_elapsed_s",
     "fetch_failed", "fetch_failed_missing", "fetch_failed_no_bad", "fetch_failed_malformed",
     "fetch_failed_timeout",
     "folder_failures",
@@ -750,11 +749,11 @@ class AccountStats:
     progress: core.DownloadProgress = field(default_factory=core.DownloadProgress)
     index: core.IndexStats = field(default_factory=core.IndexStats)
     reconnect: core.ReconnectStats = field(default_factory=core.ReconnectStats)
-    batches: tuple[tuple[float, float], ...] = ()   # (完成时刻 monotonic, 取信耗时 ms)，只留最近一个窗口
+    fetches: tuple[tuple[float, float], ...] = ()   # (完成时刻 monotonic, 单封取信耗时 ms)，只留最近一个窗口
 
 
 def _p95(values: list[float]) -> float:
-    """最近邻法的 95 分位（样本是少量批次耗时，不做插值）。"""
+    """最近邻法的 95 分位（样本是少量单封取信耗时，不做插值）。"""
     ordered = sorted(values)
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
 
@@ -1196,8 +1195,6 @@ class BackupApp:
         # 诊断采样（规格 §7）：写入器，以及 worker 发布、主线程只读的每账户统计快照
         self._diag = Diagnostics(self.log)
         self._diag.rotate()   # 启动时清一次过期诊断文件，每次运行开始时再清
-        # 进程内在途正文字节预算（ADR 0017）：一个额度管住所有账户线程的同时取信
-        self._fetch_quota = core.FetchQuota()
         self._account_stats: dict[str, AccountStats] = {}
         self._account_stats_lock = threading.Lock()
         # 左栏勾选（「备份所选」跑哪些账户）：纯界面态，不落盘；新建/读入的账户默认勾上
@@ -4728,7 +4725,7 @@ class BackupApp:
         reconnect_stats = core.ReconnectStats()
         current_folder: str | None = None
         scan_remote_ms = 0.0
-        batch_log: deque[tuple[float, float]] = deque()   # (完成时刻, 取信耗时 ms)，只留最近一个窗口
+        fetch_log: deque[tuple[float, float]] = deque()   # (完成时刻, 单封取信耗时 ms)，只留最近一个窗口
         wanted = {name for name in account.get("folders", []) if isinstance(name, str) and name} or {"INBOX"}
         sizes: dict[str, int] = {}
 
@@ -4736,17 +4733,17 @@ class BackupApp:
             """把本账户当前统计换成一份新快照供主线程读取（诊断采样，规格 §5.9）。
 
             Note:
-                只在 worker 自己的检查点调用（阶段切换、每封写完、每批发出前、每批结束、收尾），此刻核心没在
+                只在 worker 自己的检查点调用（阶段切换、每封写完、每封发出前、每封取信结束、收尾），此刻核心没在
                 改这些计数，快照内部因此互相一致。
             """
-            cutoff = time.monotonic() - DIAG_BATCH_WINDOW_S
-            while batch_log and batch_log[0][0] < cutoff:
-                batch_log.popleft()
+            cutoff = time.monotonic() - DIAG_FETCH_WINDOW_S
+            while fetch_log and fetch_log[0][0] < cutoff:
+                fetch_log.popleft()
             self._publish_account_stats(account_id, AccountStats(
                 folder=current_folder, folder_failures=folder_failures, scan_remote_ms=scan_remote_ms,
-                progress=replace(progress, failures={}, unreported_failures=set()),
+                progress=replace(progress, failures={}, unreported_failures=set(), gave_up=set()),
                 index=replace(index_stats),
-                reconnect=replace(reconnect_stats), batches=tuple(batch_log)))
+                reconnect=replace(reconnect_stats), fetches=tuple(fetch_log)))
 
         publish()   # 先把上一轮的残留快照换掉
 
@@ -4821,14 +4818,12 @@ class BackupApp:
             label = mbox_relpath if basedir is not None else eml_rel
             eml_folder_dir = eml_root / eml_rel if eml_root is not None else None
             written: set[str] = set()
-            stall = core.BatchStall()
             download_text = f"备份 {display}（{len(plan.pending)} 封）"
             reported_failures = progress.fetch_failed
 
-            def report_batch(_stats) -> None:
+            def on_fetch(fetch_ms: float) -> None:
                 nonlocal reported_failures
-                if progress.last_batch is not None:
-                    batch_log.append((time.monotonic(), progress.last_batch.fetch_ms))
+                fetch_log.append((time.monotonic(), fetch_ms))
                 publish()
                 if progress.fetch_failed != reported_failures:
                     reported_failures = progress.fetch_failed
@@ -4848,10 +4843,9 @@ class BackupApp:
                                        eml_dir=eml_folder_dir, skip_mbox=plan.local_mbox,
                                        skip_eml=plan.local_eml, foldername=display,
                                        report=report, should_stop=stop_event.is_set,
-                                       written=written, progress=progress, stall=stall,
-                                       quota=self._fetch_quota,
-                                       on_batch=report_batch,
-                                       on_batch_start=lambda _inflight: publish(),
+                                       written=written, progress=progress,
+                                       on_fetch=on_fetch,
+                                       on_fetch_start=lambda _inflight: publish(),
                                        index_mbox=index_mbox, index_eml=index_eml)
 
             def rescan(conn):
@@ -5382,8 +5376,7 @@ class BackupApp:
         progress, index, reconnect = stats.progress, stats.index, stats.reconnect
         phase = state["phase_kind"]
         view = account_rates(state, now) if phase == "download" else None
-        recent = [ms for at, ms in stats.batches if at >= now - DIAG_BATCH_WINDOW_S]
-        batch = progress.last_batch
+        recent = [ms for at, ms in stats.fetches if at >= now - DIAG_FETCH_WINDOW_S]
         inflight = progress.inflight
         reason = reconnect.last_reason
         return {
@@ -5395,15 +5388,11 @@ class BackupApp:
             "rate_msgs_per_min": round(view[0], 1) if view else None,
             "rate_bytes_per_s": round(view[1], 1) if view else None,
             "eta_s": round(view[2]) if view and view[2] is not None else None,
-            "batch_msgs": batch.msgs if batch else None,
-            "batch_bytes": batch.bytes if batch else None,
             "fetch_ms_avg": round(sum(recent) / len(recent), 1) if recent else None,
             "fetch_ms_p95": round(_p95(recent), 1) if recent else None,
             "fetch_ms_max": round(progress.max_fetch_ms, 1) if progress.max_fetch_ms is not None else None,
-            "inflight_msgs": inflight.msgs if inflight else None,
             "inflight_bytes": inflight.bytes if inflight else None,
             "inflight_elapsed_s": round(now - inflight.started_at, 1) if inflight else None,
-            "quota_wait_s": round(progress.quota_wait_s, 1),
             "fetch_failed": progress.fetch_failed,
             "fetch_failed_missing": progress.fetch_failed_missing,
             "fetch_failed_no_bad": progress.fetch_failed_no_bad,

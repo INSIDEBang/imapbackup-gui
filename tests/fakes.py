@@ -10,7 +10,6 @@ import base64
 import imaplib
 import logging
 import re
-import threading
 from builtins import list as _list  # 类内定义 list 方法会遮蔽内置名，注解里用 _list（同类型桩）
 from logging import NullHandler
 
@@ -64,53 +63,32 @@ def fallback_literal(uid: int) -> bytes:
             f"Date: Sun, 12 May 2024 02:15:30 +0000\r\nSubject: no id {uid}\r\n\r\n").encode()
 
 
-class InflightBytes:
-    """跨连接记录同时在途的正文声明字节峰值（取信额度回归用它看真实叠加）。"""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.current = 0
-        self.peak = 0
-
-    def enter(self, nbytes: int) -> None:
-        with self._lock:
-            self.current += nbytes
-            self.peak = max(self.peak, self.current)
-
-    def exit(self, nbytes: int) -> None:
-        with self._lock:
-            self.current -= nbytes
-
-
 class UidFetchServer(imaplib.IMAP4):
-    """按 UID 应答 SEARCH / FETCH 的假服务器，覆盖扫描与批量取信。
+    """按 UID 应答 SEARCH / FETCH 的假服务器，覆盖扫描与逐封取信。
 
-    raws 是 {uid: 完整 RFC822 字节}；sizes 可覆盖元数据里的 RFC822.SIZE（测试超大/零字节
-    消息时不必真的分配 9 MiB）。所有注入项默认关闭：
+    raws 是 {uid: 完整 RFC822 字节}；sizes 可覆盖元数据里的 RFC822.SIZE（测试零字节或超大
+    消息时不必真的分配内存）。所有注入项默认关闭：
 
-    - missing_uids：批次响应里不返回该 UID；单封重试也不返回。
-    - malformed_uids：返回带 UID 但缺字面量的元组；单封重试也一样。
-    - unattributed_uids：返回缺 UID 的元组（只能按畸形整页处理）。
-    - no_bad_uids：含该 UID 的批次一律 NO；单封请求也对它回 NO。
-    - no_bad_single_uids：仅单封请求回 NO（配合 missing_uids 验证重试桶优先）。
-    - no_bad_batch_times：前 N 次「多封批次」请求回 NO（逐封隔离时恢复正常）。
+    - missing_uids：响应里不返回该 UID。
+    - malformed_uids：返回带 UID 但缺字面量的元组。
+    - unattributed_uids：返回缺 UID 的元组（只能按畸形处理）。
+    - no_bad_uids：含该 UID 的请求一律 NO。
     - fail_search_times / fail_header_times / fail_body_times：对应命令前 N 次回 NO。
     - duplicate_uids：响应里重复返回该 UID（验证第一份生效）。
     - reverse_responses：故意逆序返回，验证按请求顺序处理。
     - body_hook：正文请求读取后、应答前调用 body_hook(self, uids)，可用来模拟停止。
     - raise_body：正文请求直接抛出该异常（abort/OSError 传播）。
-    - raise_body_hook：按批次返回要抛出的异常；返回 None 表示正常应答。用来让
-      指定 UID 或指定批次的正文请求超时，而不影响其余请求。
-    - inflight：共享的 InflightBytes，把本连接的在途正文声明字节也记进同一个账（跨账户额度）。
+    - raise_body_hook：按请求返回要抛出的异常；返回 None 表示正常应答。用来让指定 UID 的
+      正文请求超时，而不影响其余请求。
     - select_ok=False / uidvalidity=None：SELECT 失败、缺 UIDVALIDITY。
     """
     def __init__(self, raws, *, sizes=None, uidvalidity: int | str | None = 777, select_ok=True,
                  missing_uids=(), malformed_uids=(), unattributed_uids=(),
-                 no_bad_uids=(), no_bad_single_uids=(), no_bad_folders=(), no_bad_batch_times=0,
+                 no_bad_uids=(), no_bad_folders=(),
                  fail_search_times=0, fail_header_times=0, fail_body_times=0,
                  duplicate_uids=(), folders=("INBOX",), select_fail_folders=(),
                  reverse_responses=False, body_hook=None, raise_body=None,
-                 raise_body_hook=None, inflight=None, internaldate=DEFAULT_INTERNALDATE):
+                 raise_body_hook=None, internaldate=DEFAULT_INTERNALDATE):
         self.raws = dict(raws)
         self.sizes = dict(sizes or {})
         self.uidvalidity = uidvalidity
@@ -119,9 +97,7 @@ class UidFetchServer(imaplib.IMAP4):
         self.malformed_uids = set(malformed_uids)
         self.unattributed_uids = set(unattributed_uids)
         self.no_bad_uids = set(no_bad_uids)
-        self.no_bad_single_uids = set(no_bad_single_uids)
         self.no_bad_folders = set(no_bad_folders)
-        self.no_bad_batch_times = no_bad_batch_times
         self.fail_search_times = fail_search_times
         self.fail_header_times = fail_header_times
         self.fail_body_times = fail_body_times
@@ -132,7 +108,6 @@ class UidFetchServer(imaplib.IMAP4):
         self.body_hook = body_hook
         self.raise_body = raise_body
         self.raise_body_hook = raise_body_hook
-        self.inflight = inflight
         self.internaldate = internaldate
         self.current_mailbox: str | None = None
         self.untagged_responses: dict[str, _list] = {}
@@ -163,17 +138,6 @@ class UidFetchServer(imaplib.IMAP4):
         return "OK", [str(len(self.raws)).encode()]
 
     def uid(self, command, *args) -> tuple[str, _list]:
-        if self.inflight is None or not (command == "FETCH" and len(args) > 1 and "BODY.PEEK[]" in args[1]):
-            return self._answer(command, *args)
-        uids = [int(part) for part in args[0].split(",") if part]
-        booked = sum(self.sizes.get(uid, len(self.raws.get(uid, b""))) for uid in uids)
-        self.inflight.enter(booked)
-        try:
-            return self._answer(command, *args)
-        finally:
-            self.inflight.exit(booked)
-
-    def _answer(self, command, *args) -> tuple[str, _list]:
         self.uid_calls.append((command, list(args)))
         if command == "SEARCH":
             if self.fail_search_times:
@@ -207,13 +171,8 @@ class UidFetchServer(imaplib.IMAP4):
                 return "NO", [b"body failed"]
             if self.body_hook is not None:
                 self.body_hook(self, uids)
-        if len(uids) > 1 and self.no_bad_batch_times:
-            self.no_bad_batch_times -= 1
-            return "NO", [b"batch rejected"]
         if self.no_bad_uids & set(uids):
             return "NO", [b"uid rejected"]
-        if len(uids) == 1 and self.no_bad_single_uids & set(uids):
-            return "NO", [b"single uid rejected"]
         self._in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self._in_flight)
         try:

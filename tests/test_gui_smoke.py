@@ -3391,12 +3391,12 @@ def test_backup_account_reports_fetch_failure_buckets(app, monkeypatch, tmp_path
             progress.fetch_failed += 2
             progress.fetch_failed_no_bad += 1
             progress.fetch_failed_timeout += 1
-            _k["on_batch"](None)
+            _k["on_fetch"](0.0)
         else:
             progress.fetch_failed += 1
             progress.fetch_failed_malformed += 1
-            _k["on_batch"](None)
-            raise g.core.FolderFetchError("every UID in a FETCH batch was rejected by the server")
+            _k["on_fetch"](0.0)
+            raise g.core.FolderFetchError("UIDVALIDITY changed twice during one folder run")
 
     monkeypatch.setattr(g.core, "download_messages", fake_download)
 
@@ -3826,15 +3826,20 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
     stalled: list[str] = []
     probe = _InFlightProbe()
 
+    first_seen: set[str] = set()
+
     def hook_for(user: str):
         def hook(_server, _uids):
+            if user in first_seen:             # 只有每条连接的第一封在栅栏会合，之后的请求直接放行
+                return
+            first_seen.add(user)
             try:
                 all_fetching.wait(timeout=10)
             except g.threading.BrokenBarrierError as exc:
                 broken.append(exc)
                 return
             if user == target["user"]:
-                stop_target.set()   # 正文已取回、写盘前看到停止：这一批整批丢弃（规格 §5.5）
+                stop_target.set()   # 正文已取回、写盘前看到停止：这一封丢弃（规格 §5.5）
                 stop_fired.set()
             elif not stop_fired.wait(timeout=10):
                 stalled.append(user)
@@ -3860,7 +3865,7 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
     assert set(done) == {account["id"] for account in accounts}, done
     event = done[target["id"]]
     assert event[5] is True, event          # 停止优先，不判失败
-    assert event[2] == 0, event             # 在途批被丢弃，一封都没写
+    assert event[2] == 0, event             # 在途的那一封被丢弃，一封都没写
     for account in others:
         event = done[account["id"]]
         assert event[5] is False, (account["id"], event)   # 停止信号没有外溢
@@ -3872,7 +3877,7 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
 def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp_path):
     """G 组：6 个账户并发时 A 断线重连；其余 5 个在重连期间跑完，阶段与计数和干净跑法一致。"""
     _drain_worker_events(app)
-    raws_a = _fake_mailbox("ra", 66)[0]      # 64 + 2 两批，断线发生在第二批
+    raws_a = _fake_mailbox("ra", 66)[0]      # 断线发生在第 2 封的正文请求上
     raws_b = _fake_mailbox("rb", 10)[0]
     a = _worker_account("ga")
     b_accounts = [_worker_account("gb", i) for i in range(5)]
@@ -3886,8 +3891,8 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
     b_ids = {account["user"]: account["id"] for account in b_accounts}
     probe = _InFlightProbe()
 
-    def drop_second_batch(_server, uids):
-        # 第一批 64 封已落盘，第二批取回前断线：重连后只该补后两封（written 续跑）
+    def drop_second_body(_server, uids):
+        # 第 1 封已落盘，第 2 封取回前断线：重连后只该补后 65 封（written 续跑）
         a_batches.append(list(uids))
         if len(a_batches) == 2:
             raise imaplib.IMAP4.abort("socket error: EOF")
@@ -3899,7 +3904,7 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
 
     def connect(cfg, _log):
         if cfg.user == a["user"]:
-            server = UidFetchServer(dict(raws_a), folders=("INBOX",), body_hook=drop_second_batch)
+            server = UidFetchServer(dict(raws_a), folders=("INBOX",), body_hook=drop_second_body)
             if a_servers:
                 a_in_reconnect.set()
                 # A 的重连拨号必须等 5 个账户都跑完：B 若被 A 的重连挡住，这里会等到超时
@@ -3963,8 +3968,8 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
 
     assert a_waited == [True], a_waited       # A 的重连拨号确实等到了「5 个 B 都已跑完」
     assert len(a_servers) == 2, a_servers     # 断一次、重连一次
-    assert a_servers[0].body_fetches == [list(range(1, 65)), [65, 66]], a_servers[0].body_fetches
-    assert a_servers[1].body_fetches == [[65, 66]], a_servers[1].body_fetches   # 只补没写完的两封
+    assert a_servers[0].body_fetches == [[1], [2]], a_servers[0].body_fetches
+    assert a_servers[1].body_fetches == [[uid] for uid in range(2, 67)], a_servers[1].body_fetches   # 只补没写完的 65 封
     assert done[a["id"]][2] == 66 and done[a["id"]][5] is False, done[a["id"]]
     assert done[a["id"]][7:12] == (0, 0, 0, 0, 0), done[a["id"]]
     mbox = g.core.mailbox.mbox(tmp_path / a["id"] / a["user"] / "INBOX.mbox")
@@ -5475,7 +5480,7 @@ def test_sample_rates_match_the_second_line_and_exist_only_while_downloading(app
 
 
 def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_clock, monkeypatch, tmp_path):
-    """失败计数、重连、批次、索引与远端扫描耗时都来自 worker 发布的快照，且与备份结果一致。"""
+    """失败计数、重连、在途请求、索引与远端扫描耗时都来自 worker 发布的快照，且与备份结果一致。"""
     raws = _fake_mailbox("w", 4)[0]
     dropped = []
 
@@ -5506,7 +5511,7 @@ def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_cl
             end["folder_failures"]) == (1, 1, 0, 0, 0, 0)
     assert (end["reconnect_attempts"], end["reconnect_successes"], end["reconnect_exhausted"],
             end["uidvalidity_changes"], end["reconnect_reason"]) == (1, 1, False, 0, "abort")
-    assert (end["batch_msgs"], end["batch_bytes"]) == (4, sum(len(raw) for raw in raws.values()))
+    assert (end["inflight_bytes"], end["inflight_elapsed_s"]) == (None, None)   # 收尾时没有请求在途
     assert end["fetch_ms_avg"] is not None and end["fetch_ms_p95"] is not None
     assert (end["index_hits"], end["index_misses"], end["index_disabled"]) == (0, 1, False)
     assert isinstance(end["scan_local_ms"], int) and end["scan_local_ms"] >= 0
@@ -5516,21 +5521,22 @@ def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_cl
 
 def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app, diag_env, diag_clock,
                                                                               monkeypatch, tmp_path):
-    """真线程 worker 卡在第 2 批正文请求上：主线程的 sample 读到第 1 批完成后的进度、批次与速率。"""
-    raws = _fake_mailbox("live", 68)[0]                          # 第 1 批 64 封，第 2 批 4 封
+    """真线程 worker 卡在第 5 封正文请求上：主线程的 sample 读到前 4 封写完后的进度、在途请求与速率。"""
+    raws = _fake_mailbox("live", 68)[0]
     gates = [(g.threading.Event(), g.threading.Event()) for _ in range(2)]   # (已到达, 放行)
+    hold_from = 3                            # 前 3 封直接写完（速率至少要 3 个样本），卡住第 4、5 封的请求
     requests: list[list[int]] = []
 
-    def hold_each_batch(_server, uids):
+    def hold_the_fourth_and_fifth_fetches(_server, uids):
         index = len(requests)
         requests.append(list(uids))
-        if index < len(gates):
-            reached, go = gates[index]
+        if hold_from <= index < hold_from + len(gates):
+            reached, go = gates[index - hold_from]
             reached.set()
             assert go.wait(10)
 
     monkeypatch.setattr(g.core, "connect_and_login",
-                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_each_batch))
+                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_fourth_and_fifth_fetches))
     account = _diag_account(app, "live")
     app._cycle["t0"] = diag_clock.now
     app.events.put(("account_begin", account["id"]))
@@ -5539,9 +5545,9 @@ def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app
     thread.start()
     try:
         assert gates[0][0].wait(10)
-        pump(app)                                                # t=1000：连接/扫描/下载阶段与 totals
+        pump(app)                                                # t=1000：连接/扫描/下载阶段、totals 与前 3 封
         diag_clock.now = 1005.0
-        gates[0][1].set()                                        # 第 1 批在 t=1005 完成
+        gates[0][1].set()                                        # 第 4 封在 t=1005 完成
         assert gates[1][0].wait(10)
         pump(app)
         diag_clock.now = 1010.0
@@ -5553,34 +5559,35 @@ def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app
         thread.join(10)
     assert not thread.is_alive()
 
-    first_batch = sum(len(raws[uid]) for uid in range(1, 65))
+    total_bytes = sum(len(raw) for raw in raws.values())
+    done_bytes = sum(len(raws[uid]) for uid in range(1, 5))
     assert (sample["phase"], sample["folder"], sample["account"]) == ("download", "INBOX", "live@example.com")
-    assert (sample["done_msgs"], sample["done_bytes"]) == (64, first_batch)
-    assert (sample["pending_msgs"], sample["pending_bytes"]) == (68, sum(len(raw) for raw in raws.values()))
-    assert (sample["batch_msgs"], sample["batch_bytes"]) == (64, first_batch)
+    assert (sample["done_msgs"], sample["done_bytes"]) == (4, done_bytes)
+    assert (sample["pending_msgs"], sample["pending_bytes"]) == (68, total_bytes)
+    assert sample["inflight_bytes"] == len(raws[5]) and sample["inflight_elapsed_s"] is not None
     assert sample["fetch_ms_avg"] is not None and sample["fetch_ms_p95"] is not None
-    assert sample["rate_msgs_per_min"] == pytest.approx(768.0)    # 64 封 / 5 秒
-    assert sample["rate_bytes_per_s"] == pytest.approx(first_batch / 5, abs=0.1)
-    assert sample["eta_s"] is None                               # 距首封完成不足 10 秒
+    assert sample["rate_msgs_per_min"] == pytest.approx(24.0)        # 4 封 / 10 秒
+    assert sample["rate_bytes_per_s"] == pytest.approx(done_bytes / 10, abs=0.1)
+    assert sample["eta_s"] == pytest.approx((total_bytes - done_bytes) / (done_bytes / 10), rel=1e-3)
     pump(app, 5)
     (end,) = _diag_rows(diag_env, "account_end")
-    assert (end["result"], end["done_msgs"], end["batch_msgs"]) == ("completed", 68, 4)
+    assert (end["result"], end["done_msgs"], end["inflight_bytes"]) == ("completed", 68, None)
 
 
-def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_clock, monkeypatch, tmp_path):
-    """真线程 worker 卡在第 2 批正文请求里跨过一个采样窗：连续两条 sample 都在途批次给值。"""
-    raws = _fake_mailbox("stall", 68)[0]                       # 第 1 批 64 封，第 2 批 4 封
+def test_a_fetch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_clock, monkeypatch, tmp_path):
+    """真线程 worker 卡在第 2 封正文请求里跨过一个采样窗：连续两条 sample 都有在途请求的读数。"""
+    raws = _fake_mailbox("stall", 68)[0]
     reached, go = g.threading.Event(), g.threading.Event()
     requests: list[list[int]] = []
 
-    def hold_the_second_batch(_server, uids):
+    def hold_the_second_fetch(_server, uids):
         requests.append(list(uids))
         if len(requests) > 1:
             reached.set()
             assert go.wait(10)
 
     monkeypatch.setattr(g.core, "connect_and_login",
-                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_second_batch))
+                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_second_fetch))
     account = _diag_account(app, "stall")
     app._cycle["t0"] = diag_clock.now
     app.events.put(("account_begin", account["id"]))
@@ -5589,7 +5596,7 @@ def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_cloc
     thread.start()
     try:
         assert reached.wait(10)
-        pump(app, 5)                                           # 第 1 批的阶段与 64 封：都在 fake t=1000
+        pump(app, 5)                                           # 第 1 封写完后的阶段与计数：都在 fake t=1000
         diag_clock.now = 1010.0
         _diag_tick(app)
         diag_clock.now = 1020.0
@@ -5600,97 +5607,45 @@ def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_cloc
         thread.join(10)
     assert not thread.is_alive()
 
-    second_batch = sum(len(raws[uid]) for uid in range(65, 69))
-    assert [row["inflight_msgs"] for row in samples] == [4, 4], samples
-    assert [row["inflight_bytes"] for row in samples] == [second_batch, second_batch], samples
+    assert [row["inflight_bytes"] for row in samples] == [len(raws[2])] * 2, samples
     # 已等时长只比增量：started_at 出自核心的真实单调钟，采样用的是测试假钟，两者绝对值不可比
     waits = [row["inflight_elapsed_s"] for row in samples]
     assert waits[0] is not None and waits[1] - waits[0] == pytest.approx(10.0, abs=0.1), samples
-    assert samples[0]["fetch_ms_avg"] is not None                 # 第 1 批还在 10 秒窗内
+    assert samples[0]["fetch_ms_avg"] is not None                 # 第 1 封还在 10 秒窗内
     assert samples[1]["fetch_ms_avg"] is None                     # 出窗后只有在途字段能说明请求还没答完
-    assert samples[-1]["batch_msgs"] == 64 and samples[-1]["fetch_ms_max"] is not None
+    assert samples[-1]["fetch_ms_max"] is not None
 
 
-def test_a_sample_reports_the_inflight_batch_and_the_longest_batch_of_the_run(app, diag_env, diag_clock):
-    """在途批次取自 worker 发出请求前发布的快照；本账户最长单批跨采样窗累计，还没发出过批次就是 null。"""
+def test_a_sample_reports_the_inflight_fetch_and_the_longest_fetch_of_the_run(app, diag_env, diag_clock):
+    """在途请求取自 worker 发出请求前发布的快照；本账户最长单次取信跨采样窗累计，还没发出过请求就是 null。"""
     account = _diag_account(app, "inflight")
     app._cycle["t0"] = diag_clock.now
     _diag_begin(app, account, "download", "备份 INBOX（若干封）")
     (phase,) = _diag_rows(diag_env, "phase")
-    assert (phase["inflight_msgs"], phase["inflight_bytes"],
-            phase["inflight_elapsed_s"], phase["fetch_ms_max"]) == (None, None, None, None)
+    assert (phase["inflight_bytes"], phase["inflight_elapsed_s"],
+            phase["fetch_ms_max"]) == (None, None, None)
 
-    inflight = g.core.InflightBatch(msgs=9, bytes=12345, started_at=1002.5)
+    inflight = g.core.InflightFetch(bytes=12345, started_at=1002.5)
     app._publish_account_stats(account["id"], g.AccountStats(
-        folder="INBOX", batches=((1004.0, 300.0), (1006.0, 120.0)),
+        folder="INBOX", fetches=((1004.0, 300.0), (1006.0, 120.0)),
         progress=g.core.DownloadProgress(max_fetch_ms=543210.0, inflight=inflight)))
     diag_clock.now = 1010.0
     _diag_tick(app)
 
     (sample,) = _diag_rows(diag_env, "sample")
-    assert (sample["inflight_msgs"], sample["inflight_bytes"]) == (9, 12345)
-    assert sample["inflight_elapsed_s"] == pytest.approx(7.5)
+    assert (sample["inflight_bytes"], sample["inflight_elapsed_s"]) == (12345, pytest.approx(7.5))
     assert sample["fetch_ms_max"] == 543210.0
 
 
-def test_the_process_holds_one_quota_shared_by_every_account(app, monkeypatch, tmp_path):
-    """GUI 每进程创建一个取信额度，传给每个账户的正文下载调用（规格 §5.2.7、ADR 0017）。"""
-    quotas: list[object] = []
-
-    class FakeServer:
-        def __init__(self):
-            self.untagged_responses = {"UIDVALIDITY": [b"777"]}
-
-        def select(self, *_args, **_kwargs):
-            return "OK", b""
-
-        def logout(self):
-            pass
-
-    monkeypatch.setattr(g.core, "connect_and_login", lambda cfg, log: FakeServer())
-    monkeypatch.setattr(g.core, "get_names", lambda *a, **k: [("INBOX", "INBOX.mbox", "INBOX", "INBOX")])
-    monkeypatch.setattr(g.core, "scan_folder", lambda *a, **k: g.core.FolderScan({"<m@x>": (1, 10)}, 777))
-    monkeypatch.setattr(g.core, "scan_file", lambda *a, **k: {})
-    monkeypatch.setattr(g.core, "scan_eml_dir", lambda *a, **k: {})
-    monkeypatch.setattr(g.core, "ensure_basedir", lambda *a, **k: None)
-    monkeypatch.setattr(g.core, "create_folder_structure", lambda *a, **k: None)
-    monkeypatch.setattr(g.core, "download_messages",
-                        lambda _server, _label, *_a, quota=None, **_k: quotas.append(quota))
-
-    for index in (0, 1):
-        account = _worker_account("quota", index)
-        app._backup_account(account, str(tmp_path / account["id"]), app.events,
-                            logging.getLogger("test.quota"), g.threading.Event())
-
-    assert len(quotas) == 2, quotas
-    assert all(isinstance(quota, g.core.FetchQuota) for quota in quotas), quotas
-    assert quotas[0] is quotas[1] is app._fetch_quota
-
-
-def test_a_sample_reports_the_seconds_its_account_waited_for_the_quota(app, diag_env, diag_clock):
-    """额度等待按账户累计进 sample 的 quota_wait_s；开跑时没有任何请求，就是 0。"""
-    account = _diag_account(app, "quota")
-    app._cycle["t0"] = diag_clock.now
-    _diag_begin(app, account, "download", "备份 INBOX（若干封）")
-    app._publish_account_stats(account["id"], g.AccountStats(
-        folder="INBOX", progress=g.core.DownloadProgress(quota_wait_s=1.5)))
-    diag_clock.now = 1010.0
-    _diag_tick(app)
-
-    (sample,) = _diag_rows(diag_env, "sample")
-    assert sample["quota_wait_s"] == 1.5
-    assert _diag_rows(diag_env, "phase")[0]["quota_wait_s"] == 0.0
-
-
-def test_batch_timings_cover_only_the_last_ten_seconds(app, diag_env, diag_clock):
-    """fetch_ms_avg/p95 只统计最近 10 秒完成的批次；窗内没有批次就是 null。"""
+def test_fetch_timings_cover_only_the_last_ten_seconds(app, diag_env, diag_clock):
+    """fetch_ms_avg/p95 只统计最近 10 秒完成的单封取信；窗内没有取信完成就是 null。"""
     account = _diag_account(app, "timing")
     app._cycle["t0"] = diag_clock.now
     _diag_begin(app, account, "download", "备份 INBOX（若干封）")
-    # (完成时刻, 取信耗时 ms)：1000 的那批在 1010 正落在窗口边界上（计入），1020.5 时全部出窗
-    batches = tuple((1000.0 + offset, ms) for offset, ms in ((0.0, 9000.0), (2.0, 100.0), (4.0, 200.0), (6.0, 300.0),
+    # (完成时刻, 取信耗时 ms)：1000 的那封在 1010 正落在窗口边界上（计入），1020.5 时全部出窗
+    fetches = tuple((1000.0 + offset, ms) for offset, ms in ((0.0, 9000.0), (2.0, 100.0), (4.0, 200.0), (6.0, 300.0),
                                                            (8.0, 400.0), (9.0, 500.0)))
-    app._publish_account_stats(account["id"], g.AccountStats(folder="INBOX", batches=batches))
+    app._publish_account_stats(account["id"], g.AccountStats(folder="INBOX", fetches=fetches))
     diag_clock.now = 1010.0
     _diag_tick(app)
     sample = _diag_rows(diag_env, "sample")[-1]
