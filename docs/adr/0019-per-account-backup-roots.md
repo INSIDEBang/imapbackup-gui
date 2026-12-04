@@ -46,7 +46,7 @@ ADR 0010 把备份位置做成全局唯一的一个 `backup_root`：设置页「
 
 ### 不在本决策范围
 
-只读旧备份位置（第二判重来源）由 [ADR 0020](0020-read-only-previous-backup-root.md) 补充；启动后备份与定期自动备份、邮件大小显示、磁盘空间保护、完成冷却移除均未实现。本 ADR 只落地「每账户当前备份位置」这一项。
+只读旧备份位置（第二判重来源）由 [ADR 0020](0020-read-only-previous-backup-root.md) 补充。本 ADR 只落地「每账户当前备份位置」这一项。
 
 ## Consequences
 

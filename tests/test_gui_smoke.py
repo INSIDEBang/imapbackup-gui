@@ -904,7 +904,6 @@ def test_account_done_reports_partial_and_does_not_fill_progress(app):
     state = app._state(aid)
     assert state["result"][0] == "partial", state["result"]
     assert image_name(app._account_rows[aid]["icon"]) == str(app.row_partial_icon)
-    assert app._in_done_cooldown(app._find_account(aid))
 
     app._clear_message_rows()
     app._state(aid).update({"result": None, "result_at": None, "run_phase": g.PHASE_IDLE})
@@ -5193,16 +5192,27 @@ def test_account_row_status_icons_follow_phases_and_ttl(app, monkeypatch):
     app._clear_result_icon(aid, stamp)
     assert icon_is(app.row_icon_blank) and state["result"] is None
 
-    # 正常完成：绿勾 + 60s 冷却窗（同一常量）；到期清回空白
+    # 正常完成：绿勾显示 60 秒；在 Tk 定时器边界快进到期，无需等待。
+    scheduled = {}
+    after = app.root.after
+
+    def record_after(delay, callback):
+        job = after(delay, callback)
+        scheduled[job] = (delay, callback)
+        return job
+
     state["run_phase"] = g.PHASE_BACKING
-    app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.root, "after", record_after)
+        app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
     assert icon_is(app.row_done_icon) and state["result"][0] == "done"
-    assert app._in_done_cooldown(app._find_account(aid))
-    state["result_at"] = time.monotonic() - (g.DONE_COOLDOWN_S + 1)
-    assert not app._in_done_cooldown(app._find_account(aid))
-    app._clear_result_icon(aid, state["result_at"] - 1)  # 旧戳：空转不清
+    job = state["icon_job"]
+    delay, expire = scheduled[job]
+    assert delay == 60_000
+    app.root.after_cancel(job)
+    app._clear_result_icon(aid, state["result_at"] - 1)  # 旧回调不得清掉新图标
     assert icon_is(app.row_done_icon)
-    app._clear_result_icon(aid, app._state(aid)["result_at"])
+    expire()
     assert icon_is(app.row_icon_blank)
 
     # 失败：红叉常驻到下次启动；脱钩立即清
@@ -5233,58 +5243,71 @@ def test_manual_start_requires_the_account_current_root(app, monkeypatch):
         account["backup_root"] = original
 
 
-def test_done_cooldown_skips_batch_but_not_single_start(app, monkeypatch):
-    """完成冷却：批量入口跳过该账户并提示，到期后纳入；右下「开始备份」始终绕过冷却。"""
-    aid = app._selected_account_id
-    started: list[list[str]] = []
-    monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
+@pytest.mark.parametrize("button_attr", ["backup_selected_btn", "start_btn"])
+@pytest.mark.parametrize(("fetch_failed", "icon_attr"), [(0, "row_done_icon"), (1, "row_partial_icon")], ids=["done", "partial"])
+def test_finished_account_can_restart_immediately(app, monkeypatch, tmp_path, button_attr, fetch_failed, icon_attr):
+    """完成或部分完成的图标还在时，两个手动入口都能立即跑完一次增量检查。"""
+    account = current_account(app)
+    aid = account["id"]
+    monkeypatch.setitem(account, "backup_root", str(tmp_path / "backup"))
+    monkeypatch.setitem(account, "check_previous_root", False)
+    monkeypatch.setitem(app._run_passwords, aid, V["password"])
+    load_folders(app, NAMES)
     box = FakeBox()
     monkeypatch.setattr(g, "messagebox", box)
-    state = app._state(aid)
+    monkeypatch.setattr(g.threading, "Thread", sync_thread)
+    connected: list[str] = []
 
-    state["run_phase"] = g.PHASE_BACKING
-    app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
-    app._on_start_selected()
-    assert started == []                                   # 冷却中：不进预检
-    assert box.warnings and box.warnings[-1][0] == g.COOLING_WARN_TITLE
+    def connect(cfg, _log):
+        connected.append(cfg.user)
+        return UidFetchServer({})
 
-    state["result_at"] = time.monotonic() - (g.DONE_COOLDOWN_S + 1)
-    app._on_start_selected()
-    assert started == [[aid]]                              # 冷却过：纳入
+    monkeypatch.setattr(g.core, "connect_and_login", connect)
+    try:
+        set_phase(app, aid, g.PHASE_BACKING)
+        app.events.put(("account_done", aid, 3, 0, 2.0, False, 3 + fetch_failed, fetch_failed, fetch_failed, 0, 0, 0))
+        pump(app)
+        assert image_name(app._account_rows[aid]["icon"]) == str(getattr(app, icon_attr))
+        getattr(app, button_attr).invoke()
+        pump(app)
+        assert connected == [account["user"], account["user"]]  # 一次预检、一次备份
+        assert app.status_var.get() == "已是最新，无待备份邮件"
+        assert not box.warnings
+    finally:
+        app._cancel_preflight()
+        pump(app)
+        check = app._account_rows[aid]["check"]
+        check.invoke()  # 清掉本用例的终态图标与定时回调
+        check.invoke()
 
-    state["result_at"] = time.monotonic()                  # 重新进窗
-    started.clear()
-    app._on_start()                                        # 右下入口绕过冷却
-    assert started == [[aid]]
 
-    state["result"] = None
-    state["result_at"] = None
-    app._apply_account_icon(aid)
-    set_phase(app, aid, g.PHASE_IDLE)
-
-
-def test_backup_selected_appends_only_the_new_account_while_others_run(app, monkeypatch):
+@pytest.mark.parametrize("phase", [g.PHASE_CONNECTING, g.PHASE_SCANNING, g.PHASE_BACKING, g.PHASE_STOPPING])
+def test_backup_selected_appends_only_the_new_account_while_others_run(app, monkeypatch, phase):
     """已有账户在跑时再点「备份所选」：只启动勾着、空闲的新账户，在跑的不受影响。"""
     first = current_account(app)
     second = g.new_account()
     second.update({"name": "后来者", "user": "later@example.com", "server": "imap.example.com"})
-    app.accounts.append(second)
-    app._refresh_account_list()
-    app._switch_account(first["id"])
-
     started: list[list[str]] = []
-    monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
+    monkeypatch.setattr(app, "_begin_preflight", started.append)
     monkeypatch.setattr(app, "_account_credentials", lambda account, warn=True: {"server": "s"})
+    box = FakeBox()
+    monkeypatch.setattr(g, "messagebox", box)
 
-    set_phase(app, first["id"], g.PHASE_BACKING)
-    app._on_start_selected()
-    assert started == [[second["id"]]], started
-
-    set_phase(app, first["id"], g.PHASE_IDLE)
-    app.accounts.remove(second)
-    app._states.pop(second["id"], None)
-    app._refresh_account_list()
-    app._render_account_detail()
+    app.accounts.append(second)
+    try:
+        app._refresh_account_list()
+        app._switch_account(first["id"])
+        set_phase(app, first["id"], phase)
+        app.backup_selected_btn.invoke()
+        app.start_btn.invoke()
+        assert started == [[second["id"]]]
+        assert not box.warnings
+    finally:
+        set_phase(app, first["id"], g.PHASE_IDLE)
+        app.accounts.remove(second)
+        app._states.pop(second["id"], None)
+        app._refresh_account_list()
+        app._render_account_detail()
 
 
 def test_run_controls_follow_the_selected_account(app):

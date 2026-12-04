@@ -876,12 +876,12 @@ eq.put(("message", account_id, d, sizes.get(d["msg_id"], 0)))
 - 第二行文本未变不重设，避免无谓重绘。
 - 1 秒 tick **不得**触碰邮件列表、滚动位置或 `see`。
 
-### 6.3 账户图标与完成冷却
+### 6.3 账户图标与手动重跑
 
 - 新增 `partial` 状态：黄色警告图标，常驻到下次启动/重跑/取消勾选。
-- 图标优先级：`stopped`（灰方块，5 秒，ADR 0012）> `failed`（红叉，常驻）> `partial`（黄色，常驻）> `done`（绿勾，60 秒冷却）。
-- 完成冷却 `DONE_COOLDOWN_S = 60`：`done` 与 `partial` 都进入冷却；冷却内「备份所选」跳过该账户；右下「开始备份」单账户命令绕过冷却。
-- 取消勾选立即清终态图标与冷却（现有行为）。
+- 图标优先级：`stopped`（灰方块，5 秒，ADR 0012）> `failed`（红叉，常驻）> `partial`（黄色，常驻）> `done`（绿勾，显示 60 秒）。
+- 完成绿勾的显示时长（`DONE_ICON_TTL_S = 60`）只用于结果反馈；`done` 和 `partial` 都不影响两个手动入口的启动资格（ADR 0012）。
+- 取消勾选立即清空闲账户的终态图标。
 - 后台运行结束的托盘气泡沿用现有触发时机；有 `partial` 时文案包含取信失败/文件夹失败计数，不得显示「全部完成」。
 - 运行中切换账户：`_restore_run_state` 恢复该账户的计数/状态/进度；第二行按选中账户重算，不显示别的账户的速率。
 
@@ -1117,7 +1117,7 @@ ADR 需要说明：
 
 ### 11.2 GUI `imapbackup_gui.py`
 
-- 修改：`_backup_account` 两遍流程、事件契约、`_on_message_event`、`_on_account_done`、`_apply_account_icon`、`_in_done_cooldown`、`_after_account_terminal`、`_render_messages`、`_insert_message_row`、`_pump`、1 秒 tick、菜单栏、诊断写入。
+- 修改：`_backup_account` 两遍流程、事件契约、`_on_message_event`、`_on_account_done`、`_apply_account_icon`、`_after_account_terminal`、`_render_messages`、`_insert_message_row`、`_pump`、1 秒 tick、菜单栏、诊断写入。
 - 新增：`AccountStats` 线程安全快照、`SpeedTracker`/ETA 计算、`Diagnostics`、FAQ Toplevel。
 - 新增：每进程一个 `core.FetchQuota()`，传给每个账户的正文下载调用（5.2.7）；`sample` 行多一个 `quota_wait_s`。
 - 保持：第一行信息栏完全不变；`APP_MUTEX_NAME` 不变；设置页字段不变。
@@ -1197,7 +1197,7 @@ basedpyright imapbackup312.py imapbackup_gui.py
 | E 重连 | abort/BYE/OSError 重试；5 次耗尽；成功清零；认证/NO 不重试；退避停止立即生效；LIST 重连后重跑；UIDVALIDITY 不变续跑剩余；变化重扫远端、复用本地、不重复写；二次变化文件夹失败；写盘错误不重连；`BatchStalled` 不占预算、不退避，超时后文件夹继续完成 |
 | F 停止 | 每批前/每封后检查；在途批丢弃；停止后无新请求；等待额度时停止 → 本批一个请求都不发；单账户停止不影响其他账户；停止优先于重连 |
 | G 并发 | 6–7 个假账户并发；每账户同一时刻至多 1 个在途请求；取信额度（5.2.7）是唯一的跨账户等待：共享额度时在途声明字节的峰值不超过 64 MiB，与账户数无关；额度之外的共享锁/限速状态没有；停止一个不影响其余 |
-| H UI | 第二行格式与顺序；120 秒窗口（速率与 ETA 同窗）；`—` 阈值；0 如实显示；合计 ≥2 下载账户；扫描/连接/重连/停止无速率；部分完成黄色常驻；停止图标优先；冷却含 partial；列表底部跟随/上移不抢 |
+| H UI | 第二行格式与顺序；120 秒窗口（速率与 ETA 同窗）；`—` 阈值；0 如实显示；合计 ≥2 下载账户；扫描/连接/重连/停止无速率；部分完成黄色常驻；停止图标优先；完成与部分完成均可立即手动重跑；列表底部跟随/上移不抢 |
 | I 诊断 | 10 秒 sample；phase/account_end/run_end 立即；run ID 共享；字段齐全（schema 2：在途批次封数/字节/已等时长、本账户最长单批耗时与本账户额度累计等待秒数）；批次不结束时连续多条 sample 的在途值仍在；隐私白名单；14 天只删 `diag-*`；写失败禁用继续；CLI 不写 |
 | J FAQ | 菜单打开；Q1–Q4 文案；只读滚动；单例；Esc；不连服务器/不读凭证/不写设置 |
 | K CLI | 参数、退出码、正常 stdout 不变；无诊断文件；批量/重连策略与 GUI 共用核心；文件夹失败继续 |
@@ -1375,14 +1375,14 @@ WP-9（全量验收/现场数据包，依赖全部）
 
 **范围**
 
-- `imapbackup_gui.py`：`_backup_account` 两遍流程、索引、重连、`DownloadProgress`、事件契约、`_on_message_event`/`_on_account_done` 新参数、`AccountStats`、partial 图标与冷却。
+- `imapbackup_gui.py`：`_backup_account` 两遍流程、索引、重连、`DownloadProgress`、事件契约、`_on_message_event`/`_on_account_done` 新参数、`AccountStats`、partial 图标。
 - 失败计数与账户结果文案。
 - 保持 ADR 0012 的独立运行/停止/退出模型。
 
 **验收测试**
 
 - 第 12.2 节 C/F/G/H 中与 worker/图标/部分完成相关的断言。
-- GUI 假服务器测试：取信失败 → partial；文件夹失败 → partial；停止 → stopped 优先；正常 → done；冷却含 partial；单账户开始绕过冷却。
+- GUI 假服务器测试：取信失败 → partial；文件夹失败 → partial；停止 → stopped 优先；正常 → done；完成与部分完成均可立即手动重跑。
 - `uv run pytest -m gui -q` 在有显示环境通过。
 
 **依赖**：WP-1、WP-2、WP-3。

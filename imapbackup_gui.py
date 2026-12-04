@@ -89,9 +89,7 @@ PHASE_BACKING = "backing"
 PHASE_STOPPING = "stopping"
 ACTIVE_PHASES = (PHASE_CONNECTING, PHASE_SCANNING, PHASE_BACKING, PHASE_STOPPING)
 
-# 完成冷却＝绿勾显示窗＝「备份所选」跳过窗，同一个常量（ADR 0012）：刚跑完的账户短时间内
-# 不被批量入口重连重扫，但右下「开始备份」可绕过它立即更新这一个账户。
-DONE_COOLDOWN_S = 60
+DONE_ICON_TTL_S = 60              # 完成绿勾的显示时长（秒）：只作结果反馈
 STOPPED_ICON_TTL_S = 5            # 已停止灰方块的显示窗（秒）：停止是用户发起的，只需一个短反馈
 QUIT_STOP_TIMEOUT_S = 15.0        # 退出时等各账户写完当前封、干净收尾的上限，超时强退
 SCAN_ICON_COLOR = "#2b6fd0"       # 统计中（含连接）：蓝色扫描
@@ -356,9 +354,6 @@ QUIT_CONFIRM_TEXT = ("仍有 {n} 个账户正在备份。\n\n"
                      "退出将先停止这些备份（当前邮件写完后干净退出），确定要退出吗？")
 QUIT_CONFIRM_BTN = "退出程序"
 QUIT_WAITING_TEXT = "正在停止，等待 {n} 个账户收尾…"
-COOLING_WARN_TITLE = "账户刚完成备份"
-COOLING_WARN_TEXT = ("以下账户刚完成备份，{cooldown} 秒内不会被「备份所选」重复启动：\n{names}\n\n"
-                     "想立即更新其中某个账户，选中它后点右下角「开始备份」。")
 ACTIVE_DELETE_WARN_TITLE = "账户正在备份"
 ACTIVE_DELETE_WARN_TEXT = "请先停止该账户的备份，再删除账户。"
 SETTINGS_HINT_TEXT = ("托盘图标（任务栏右下角通知区域）从程序启动起常驻，直到退出：左键单击它恢复窗口，右键菜单可停止备份或退出。\n"
@@ -2483,7 +2478,7 @@ class BackupApp:
                      "progress": None, "result": None,
                      "run_phase": PHASE_IDLE,        # 账户独立备份阶段（见 ACTIVE_PHASES）
                      "phase_kind": PHASE_IDLE,       # 第二行阶段：download/backoff 等，不只四种运行态
-                     "result_at": None,             # 终态时刻（monotonic）：冷却窗与绿勾 TTL 共用
+                     "result_at": None,             # 终态时刻（monotonic）：防止旧定时回调清掉新图标
                      "icon_job": None}              # 终态图标的自动清除 after 句柄
             self._states[account_id] = state
         return state
@@ -3202,7 +3197,7 @@ class BackupApp:
         self._checked_accounts = {account_id for account_id, row in self._account_rows.items()
                                   if row["var"].get()}
         for account_id in previous - self._checked_accounts:
-            # 脱钩＝撤掉备份意愿：空闲账户的终态图标/冷却立即清掉（活动账户跑完也不再挂终态图标）
+            # 脱钩＝撤掉备份意愿：空闲账户的终态图标立即清掉（活动账户跑完也不再挂终态图标）
             state = self._states.get(account_id)
             if state is not None and state["run_phase"] == PHASE_IDLE and state["result"] is not None:
                 self._cancel_result_icon_job(state)
@@ -4506,7 +4501,7 @@ class BackupApp:
         self._fit_status()
 
     def _on_start(self) -> None:
-        """备份当前账户（右下入口）：校验后走连接预检。显式单账户命令绕过完成冷却（ADR 0012）。"""
+        """备份当前空闲账户（右下入口）：校验后走连接预检。"""
         if self._visible_account_active() or self._preflight_active():
             return
         account = self._find_account(self._selected_account_id)
@@ -4522,18 +4517,8 @@ class BackupApp:
         self._sync_visible_folder_choices()
         self._begin_preflight([account["id"]])
 
-    def _in_done_cooldown(self, account: dict) -> bool:
-        """该账户是否处于完成冷却窗（完成/部分完成）：批量入口此时跳过它，单账户入口可绕过。"""
-        state = self._states.get(account["id"])
-        if state is None or state.get("result_at") is None:
-            return False
-        result = state["result"]
-        if not (isinstance(result, tuple) and result[0] in ("done", "partial")):
-            return False
-        return time.monotonic() - state["result_at"] < DONE_COOLDOWN_S
-
     def _on_start_selected(self) -> None:
-        """「备份所选」：跑勾着、空闲且不在完成冷却窗内的账户；活动账户照跑不受影响（ADR 0012）。"""
+        """「备份所选」：预检已勾选、空闲且配置完整的账户；活动账户照跑不受影响（ADR 0012）。"""
         if self._preflight_active():
             return
         if not self.accounts:
@@ -4545,14 +4530,11 @@ class BackupApp:
             return
         ready: list[dict] = []
         skipped: list[str] = []
-        cooling: list[str] = []
         for account in chosen:
             if self._is_account_active(account["id"]):
                 continue   # 已在备份：不受影响、不重入
             if self._account_credentials(account, warn=False) is None or not account.get("backup_root"):
                 skipped.append(account_display(account))
-            elif self._in_done_cooldown(account):
-                cooling.append(account_display(account))
             else:
                 ready.append(account)
         if skipped:
@@ -4560,12 +4542,7 @@ class BackupApp:
                                    "以下账户信息不完整（缺邮箱地址、收件服务器、密码或当前备份位置），本次不备份：\n"
                                    + "\n".join(skipped), parent=self.root)
         if not ready:
-            if cooling and not skipped:
-                messagebox.showwarning(
-                    COOLING_WARN_TITLE,
-                    COOLING_WARN_TEXT.format(cooldown=DONE_COOLDOWN_S, names="\n".join(cooling)),
-                    parent=self.root)
-            elif not skipped:
+            if not skipped:
                 # 勾着的账户都已在备份中：不弹打断框，按钮反馈在行图标与进度上
                 self.log.info("勾选的账户都已在备份中，无需重复启动")
             return
@@ -5450,14 +5427,14 @@ class BackupApp:
                            account_display(account) if account else account_id,
                            fetch_failed_missing, fetch_failed_no_bad, fetch_failed_malformed,
                            fetch_failed_timeout)
-        # 终态图标只挂给仍勾选（仍有备份意愿）的账户：脱钩即意愿移除，不挂结果也不进冷却
+        # 终态图标只挂给仍勾选（仍有备份意愿）的账户：脱钩即意愿移除，不挂结果图标
         if account_id in self._checked_accounts:
             if stopped:
                 ttl = STOPPED_ICON_TTL_S
             elif partial:
                 ttl = None      # 黄色警告常驻到下次启动/重跑/取消勾选
             else:
-                ttl = DONE_COOLDOWN_S
+                ttl = DONE_ICON_TTL_S
             self._schedule_result_icon(
                 account_id, (kind, backed, skipped, seconds, pending, fetch_failed, folder_failures), ttl)
         else:
