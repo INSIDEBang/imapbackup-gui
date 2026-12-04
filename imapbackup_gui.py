@@ -26,7 +26,7 @@ contributors listed in imapbackup312.py.
 """
 from __future__ import annotations
 
-__version__ = "1.6.0"  # 与 imapbackup312.__version__ 同一个号（项目统一版本，冒烟 version.sync 守卫）
+__version__ = "1.6.1"  # 与 imapbackup312.__version__ 同一个号（项目统一版本，冒烟 version.sync 守卫）
 __author__ = "Chen Chong"
 __copyright__ = "(C) 2026 Chen Chong. Code under MIT License."
 

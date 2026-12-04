@@ -5,7 +5,7 @@
 ; 不是相对当前工作目录。所以 SetupIconFile 写裸文件名，OutputDir/Source 用 ..\ 上跳到仓库根。
 
 #define MyAppName       "IMAP Backup GUI"
-#define MyAppVersion    "1.6.0"
+#define MyAppVersion    "1.6.1"
 #define MyAppPublisher  "INSIDEBang"
 #define MyAppExeName    "imapbackup-gui.exe"
 #define MyAppCliExeName "imapbackup-gui-cli.exe"

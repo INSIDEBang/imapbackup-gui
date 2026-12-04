@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Related: [备份吞吐实现规格](../specs/backup-throughput.md) · [README Fork Notes](../../README.md#what-changed-in-160-fork)
+Related: [备份吞吐实现规格](../specs/backup-throughput.md) · [README Fork Notes](../../README.md#what-changed-in-161-fork)
 
 取代 [ADR 0013](0013-fixed-batching-no-adaptive-throttle.md) 的「固定批量」、[ADR 0015](0015-body-batch-payload-64-32mib.md)、
 [ADR 0016](0016-body-fetch-timeout-binary-halving.md) 与 [ADR 0017](0017-process-wide-fetch-quota.md) 的全部结论；

@@ -46,6 +46,6 @@ if errorlevel 1 (
 
 echo.
 echo == 完成 ==
-echo 安装程序：dist\installer\imapbackup-gui-setup-1.6.0.exe
+echo 安装程序：dist\installer\imapbackup-gui-setup-1.6.1.exe
 echo 散包目录：dist\imapbackup_gui\
 endlocal

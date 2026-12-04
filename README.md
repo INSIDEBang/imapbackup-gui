@@ -83,7 +83,7 @@ A single-window front-end for people who would rather not use a terminal: manage
 
 This fork adds capabilities on top of upstream and ships as a per-user Windows installer for non-technical colleagues. The CLI remains fully usable on its own.
 
-## What Changed in 1.6.0 (fork)
+## What Changed in 1.6.1 (fork)
 
 **Output formats and incremental scanning**
 
@@ -108,7 +108,7 @@ This fork adds capabilities on top of upstream and ships as a per-user Windows i
 * Each folder's sync starts with a full-width separator (e.g. `── [3/8] Sent Messages ──`) so it is easy to see where one folder ends and the next begins.
 * Each account's run ends with a summary line counting backed and skipped messages, fetch failures, folder failures and elapsed time; failed messages are left for the next run.
 * Log level names are spelled out (`INFO` instead of `I`).
-* Each run opens with a version banner (`imapbackup v1.6.0 starting`) so the version is visible before the first network attempt. `--quiet` keeps it out of the terminal but not out of the run log.
+* Each run opens with a version banner (`imapbackup v1.6.1 starting`) so the version is visible before the first network attempt. `--quiet` keeps it out of the terminal but not out of the run log.
 
 **Run log**
 
@@ -214,7 +214,7 @@ Remove-Item "D:\data\Downloads\mail_backup\&UXZO1mWHTvZZOQ-"
 
 ## Versioning
 
-The version number lives in `imapbackup312.py` (`__version__`) and is duplicated verbatim in `imapbackup_gui.py`: the CLI and the GUI are one project and carry one version — currently 1.6.0. Optimizations stay on 1.6.x; swapping the GUI framework would move the project to 1.7.0 or 2.0.0. `imapbackup.py` and `imapbackup38.py` are frozen/transitional and still report `1.4h`, outside this numbering. Bump the two literals together, and only when intended — never as a side effect of a feature commit. The installer carries the same number: `packaging/imapbackup-gui.iss` (`#define MyAppVersion`, which also names the setup file and the registered `AppVersion`) and the completion message in `packaging/build.bat` must move in the same change.
+The version number lives in `imapbackup312.py` (`__version__`) and is duplicated verbatim in `imapbackup_gui.py`: the CLI and the GUI are one project and carry one version — currently 1.6.1. Optimizations stay on 1.6.x; swapping the GUI framework would move the project to 1.7.0 or 2.0.0. `imapbackup.py` and `imapbackup38.py` are frozen/transitional and still report `1.4h`, outside this numbering. Bump the two literals together, and only when intended — never as a side effect of a feature commit. The installer carries the same number: `packaging/imapbackup-gui.iss` (`#define MyAppVersion`, which also names the setup file and the registered `AppVersion`) and the completion message in `packaging/build.bat` must move in the same change.
 
 The Windows installer is built from `packaging/` (see Fork Notes); release tags are cut when a version line wraps up.
 
