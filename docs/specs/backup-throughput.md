@@ -1,6 +1,6 @@
 # 备份吞吐与 35 云邮限速应对：实现规格
 
-Status: ready for implementation
+Status: partially superseded — 批量取信、超时缩批、进程内取信额度及「整批被拒即文件夹失败」已被 [ADR 0018](../adr/0018-one-message-per-fetch.md) 取代，正文改回逐封取信；本文其余部分（扫描分页、本地索引、重连、诊断采样等）仍有效，并保留为该 effort 的记录
 
 Applies to: `imapbackup312.py`、`imapbackup_gui.py`、`tests/`、`packaging/`、`README.md`
 

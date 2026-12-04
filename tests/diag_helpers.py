@@ -2,14 +2,13 @@
 import json
 from pathlib import Path
 
-# 规格 §7.3 的字段表，逐字抄写：用例拿它当 schema 的独立真相来源，而不是回读实现里的常量。
+# 诊断字段表（ADR 0018 后为 schema 3）：用例拿它当 schema 的独立真相来源，而不是回读实现里的常量。
 FIELDS = [
     "ts", "schema", "app", "run", "event", "account", "host", "folder", "phase",
     "done_msgs", "done_bytes", "pending_msgs", "pending_bytes",
     "rate_msgs_per_min", "rate_bytes_per_s", "eta_s",
-    "batch_msgs", "batch_bytes", "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
-    "inflight_msgs", "inflight_bytes", "inflight_elapsed_s",
-    "quota_wait_s",
+    "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
+    "inflight_bytes", "inflight_elapsed_s",
     "fetch_failed", "fetch_failed_missing", "fetch_failed_no_bad", "fetch_failed_malformed",
     "fetch_failed_timeout",
     "folder_failures",

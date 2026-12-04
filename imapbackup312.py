@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IMAP Incremental Backup Script (Python 3.12+ edition)
+"""IMAP Incremental Backup Script (Python 3.14+ edition)
 
 Modernized for Python 3.12:
  - argparse + dataclass config
@@ -22,7 +22,7 @@ Mark Feit, Marco Machicao, and Rui Carmo.
 """
 from __future__ import annotations
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 __author__ = "Rui Carmo (http://taoofmac.com)"
 __copyright__ = "(C) 2006-2025 Rui Carmo. Code under MIT License.(C)"
 __contributors__ = ("jwagnerhki, Bob Ippolito, Michael Leonhard, Giuseppe Scrivano <gscrivano@gnu.org>, "
@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
@@ -97,15 +97,17 @@ class SkipFolderException(Exception):
 
 
 class FolderFetchError(Exception):
-    """A whole body-fetch batch was rejected per UID: one folder failure, not an account failure."""
+    """A folder cannot finish this run (its UIDVALIDITY changed twice); one folder failure, not an account failure."""
 
 
-class BatchStalled(OSError):
-    """A body-fetch batch hit the socket read timeout; the link is rebuilt on purpose.
+class FetchTimedOut(OSError):
+    """A single body fetch hit the socket read timeout; the link is rebuilt on purpose.
 
     Retryable like any OSError, but run_with_reconnect must not spend the
-    consecutive-failure budget on it: a couple of unreadable messages would
-    otherwise exhaust the budget and fail a folder that can still back up the rest.
+    consecutive-failure budget on it: a few unreadable messages would otherwise
+    exhaust the budget and fail an account that can still back up everything else.
+    The timed-out message is counted in the timeout bucket and skipped for the rest
+    of the run (ADR 0018).
     """
 
 
@@ -145,21 +147,9 @@ class FolderScan:
 
 
 @dataclass(frozen=True)
-class BatchStats:
-    """One completed body-fetch batch, for progress/UI/diagnostics."""
+class InflightFetch:
+    """The body fetch on the wire right now: its declared bytes and start time."""
 
-    msgs: int
-    bytes: int
-    fetch_ms: float
-    backed: int
-    fetch_failed: int
-
-
-@dataclass(frozen=True)
-class InflightBatch:
-    """The body-fetch batch on the wire right now: message count and declared bytes."""
-
-    msgs: int
     bytes: int
     started_at: float
 
@@ -175,80 +165,12 @@ class DownloadProgress:
     fetch_failed_malformed: int = 0
     fetch_failed_timeout: int = 0
     done_bytes: int = 0
-    batches: int = 0
-    last_batch: BatchStats | None = None
-    inflight: InflightBatch | None = None
+    inflight: InflightFetch | None = None
     max_fetch_ms: float | None = None
-    quota_wait_s: float = 0.0
     stopped: bool = False
     failures: dict[tuple[str, str], str] = field(default_factory=dict, repr=False)
     unreported_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)
-
-
-@dataclass
-class BatchStall:
-    """One folder run's memory of body-fetch batches that hit the read timeout.
-
-    ``caps`` is the per-message ceiling on how many messages may share a batch: a
-    batch that times out has been proved too big, so every message in it may only
-    join a batch half as large as that one. A full 64-message batch therefore steps
-    down 64 → 32 → 16 → 8 → 4 → 2 → 1, and a ceiling only ever lowers. A message
-    that times out while alone at ceiling 1 moves to ``skipped`` and is given up
-    for this run.
-    """
-
-    caps: dict[str, int] = field(default_factory=dict)
-    skipped: set[str] = field(default_factory=set)
-
-
-class FetchQuota:
-    """Process-wide budget of in-flight body bytes, shared by every account thread.
-
-    ``acquire`` waits for room instead of shrinking the batch, so the requests a run
-    sends stay exactly what the batching and cap rules produce. A batch that could
-    never fit an empty budget — a message bigger than it, or one of unknown size — is
-    booked without waiting, because waiting on it would never end.
-
-    Note:
-        Counts declared ``RFC822.SIZE`` bytes, not measured memory, and only body
-        fetches are booked (the scan phase is not). Every acquire wants exactly one
-        release, which ``download_messages`` also performs when a batch fails.
-    """
-
-    def __init__(self) -> None:
-        self.inflight_bytes = 0
-        self._room = threading.Condition()
-
-    def acquire(self, nbytes: int, should_stop: Callable[[], bool] | None = None) -> float:
-        """Book nbytes against the budget, waiting for room; return the seconds waited.
-
-        The reservation always lands — even when a stop cut the wait short — so the
-        caller releases the same amount on every path.
-
-        Returns:
-            Seconds actually spent waiting; 0 when there was room right away or the
-            batch bypassed the budget.
-        """
-        wanted = max(nbytes, 0)
-        with self._room:
-            if wanted == 0 or wanted >= FETCH_QUOTA_MAX_BYTES:
-                self.inflight_bytes += wanted
-                return 0.0
-            waited = 0.0
-            while self.inflight_bytes + wanted > FETCH_QUOTA_MAX_BYTES:
-                if should_stop is not None and should_stop():
-                    break
-                tick = time.monotonic()
-                self._room.wait(FETCH_QUOTA_POLL_S)
-                waited += time.monotonic() - tick
-            self.inflight_bytes += wanted
-            return waited
-
-    def release(self, nbytes: int) -> None:
-        """Hand back what acquire booked so a waiting account can go."""
-        with self._room:
-            self.inflight_bytes -= max(nbytes, 0)
-            self._room.notify_all()
+    gave_up: set[str] = field(default_factory=set, repr=False)   # 读超时而本轮放弃的 Message-Id
 
 
 @dataclass
@@ -387,10 +309,6 @@ BAR_EMPTY = "░"
 FOLDER_DELIMS = "/\\."  # IMAP hierarchy delimiters a server may use; iterate per char
 
 SCAN_PAGE_UIDS = 500
-FETCH_BATCH_MAX_MESSAGES = 64
-FETCH_BATCH_MAX_BYTES = 32 * 1024 * 1024
-FETCH_QUOTA_MAX_BYTES = 64 * 1024 * 1024   # 进程内在途正文字节预算（ADR 0017），不是设置项
-FETCH_QUOTA_POLL_S = 0.2
 RECONNECT_MAX_ATTEMPTS = 5
 RECONNECT_BACKOFF_BASE_S = 2.0
 RECONNECT_BACKOFF_CAP_S = 300.0
@@ -682,126 +600,32 @@ def _fetch_one(server: imaplib.IMAP4, uid: int, items: str) -> tuple[str, tuple[
     return "ok", (entry[0], entry[1])
 
 
-def _plan_batches(items: list[tuple[str, int, int]],
-                  caps: Mapping[str, int]) -> list[list[tuple[str, int, int]]]:
-    """Split UID-sorted (Message-Id, UID, size) into <=64 messages / <=32 MiB batches.
+def _fetch_body(server: imaplib.IMAP4, uid: int, log: logging.Logger,
+                display: str) -> tuple[str, tuple[bytes, bytes] | None]:
+    """Fetch one message body: ok / missing / malformed / no_bad (ADR 0018).
 
-    A batch holds at most the smallest per-message ceiling of its members (``caps``,
-    from the stall tracker), so a message whose batches keep timing out is retried in
-    ever smaller groups and ceiling 1 takes a batch of its own. Unknown (size <= 0)
-    and oversized messages also take a batch of their own, so one huge message never
-    drags neighbours over the byte cap.
+    A request the server rejects is retried once; after that the status is final
+    and the caller books it as a fetch failure for that message.
     """
-    batches: list[list[tuple[str, int, int]]] = []
-    current: list[tuple[str, int, int]] = []
-    current_bytes = 0
-    current_cap = FETCH_BATCH_MAX_MESSAGES
-    for item in items:
-        size = item[2]
-        cap = caps.get(item[0], FETCH_BATCH_MAX_MESSAGES)
-        if size <= 0 or size > FETCH_BATCH_MAX_BYTES or cap == 1:
-            if current:
-                batches.append(current)
-            batches.append([item])
-            current, current_bytes, current_cap = [], 0, FETCH_BATCH_MAX_MESSAGES
-            continue
-        if len(current) >= min(current_cap, cap) or current_bytes + size > FETCH_BATCH_MAX_BYTES:
-            batches.append(current)
-            current, current_bytes, current_cap = [], 0, FETCH_BATCH_MAX_MESSAGES
-        current.append(item)
-        current_bytes += size
-        current_cap = min(current_cap, cap)
-    if current:
-        batches.append(current)
-    return batches
-
-
-def _body_fetch_attempt(server: imaplib.IMAP4, uids: list[int]) -> tuple[dict[int, tuple[bytes, bytes | None]], int, set[int], str | None]:
-    typ, data = server.uid("FETCH", ",".join(str(uid) for uid in uids), BODY_FETCH_ITEMS)
-    if typ != "OK":
-        return {}, 0, set(), str(data)
-    parsed, unattributed, duplicates = _parse_uid_response(data)
-    return parsed, unattributed, duplicates, None
-
-
-def _isolate_body(server: imaplib.IMAP4, uids: list[int], log: logging.Logger,
-                  display: str) -> tuple[dict[int, tuple[bytes, bytes]], dict[int, str]]:
-    """Retry every UID of a rejected batch one by one; all NO/BAD is a folder failure."""
-    fetched: dict[int, tuple[bytes, bytes]] = {}
-    failures: dict[int, str] = {}
-    for uid in uids:
+    status, entry = _fetch_one(server, uid, BODY_FETCH_ITEMS)
+    if status == "no_bad":
+        log.warning("%s: FETCH for UID %d rejected by the server, retrying", display, uid)
         status, entry = _fetch_one(server, uid, BODY_FETCH_ITEMS)
-        if status == "ok" and entry is not None:
-            fetched[uid] = entry
-        else:
-            failures[uid] = status if status != "ok" else "malformed"
-    if failures and len(failures) == len(uids) and all(bucket == "no_bad" for bucket in failures.values()):
-        raise FolderFetchError("every UID in a FETCH batch was rejected by the server")
-    log.info("%s: isolated batch → %d fetched, %d failed", display, len(fetched), len(failures))
-    return fetched, failures
+    return status, entry
 
 
-def _fetch_batch(server: imaplib.IMAP4, batch: list[tuple[str, int, int]], log: logging.Logger,
-                 display: str) -> tuple[dict[int, tuple[bytes, bytes]], dict[int, str]]:
-    """Fetch one batch and classify per-UID failures without writing anything."""
-    uids = [uid for _, uid, _ in batch]
-    parsed, unattributed, duplicates, error = _body_fetch_attempt(server, uids)
-    if error is not None:
-        log.warning("%s: FETCH rejected, retrying batch", display)
-        parsed, unattributed, duplicates, error = _body_fetch_attempt(server, uids)
-        if error is not None:
-            log.warning("%s: FETCH rejected after retry, isolating UIDs", display)
-            return _isolate_body(server, uids, log, display)
-    if unattributed:
-        log.warning("%s: %d FETCH response(s) had no UID", display, unattributed)
-    if duplicates:
-        log.warning("%s: duplicate UID(s) in FETCH response, keeping the first: %s",
-                    display, sorted(duplicates))
-    unknown = set(parsed) - set(uids)
-    if unknown:
-        log.warning("%s: FETCH returned unrequested UIDs %s", display, sorted(unknown))
-    fetched: dict[int, tuple[bytes, bytes]] = {}
-    failures: dict[int, str] = {}
-    for uid in uids:
-        entry = parsed.get(uid)
-        if entry is not None and entry[1] is not None:
-            fetched[uid] = (entry[0], entry[1])
-            continue
-        status, retry = _fetch_one(server, uid, BODY_FETCH_ITEMS)
-        if status == "ok" and retry is not None:
-            fetched[uid] = retry
-        else:
-            failures[uid] = status if status != "ok" else "malformed"
-    return fetched, failures
+def _give_up_on_timeout(exc: TimeoutError, msg_id: str, uid: int, size: int,
+                        progress: DownloadProgress, log: logging.Logger, display: str) -> NoReturn:
+    """Count a message whose own fetch timed out and skip it for the rest of the run.
 
-
-def _handle_batch_timeout(exc: TimeoutError, batch: list[tuple[str, int, int]],
-                          stall: BatchStall | None, progress: DownloadProgress,
-                          log: logging.Logger, display: str) -> NoReturn:
-    """Halve a timed-out batch for the next attempt, or give up one lone message.
-
-    Always raises: the original timeout when the caller keeps no stall tracker
-    (old behavior), else BatchStalled so the link is rebuilt. The batch was not
-    written, and imaplib cannot be trusted after a read timeout.
+    Always raises FetchTimedOut so the link is rebuilt: nothing was written, and
+    imaplib cannot be trusted after a read timeout. The next run retries the message.
     """
-    if stall is None:
-        raise exc
-    if len(batch) == 1 and stall.caps.get(batch[0][0]) == 1:
-        msg_id, uid, size = batch[0]
-        del stall.caps[msg_id]
-        stall.skipped.add(msg_id)
-        _record_failure(progress, (display, msg_id), "timeout")
-        log.warning("%s: giving up on %s (UID %d, %s) after it timed out alone; skipping it for this run",
-                    display, msg_id, uid, pretty_byte_count(size))
-        raise BatchStalled(f"single message fetch timed out (UID {uid})") from exc
-    new_cap = (len(batch) + 1) // 2
-    for msg_id, _, _ in batch:
-        stall.caps[msg_id] = min(stall.caps.get(msg_id, FETCH_BATCH_MAX_MESSAGES), new_cap)
-    total_bytes = sum(size for _, _, size in batch)
-    log.warning("%s: body fetch of %d message(s), %s, timed out; the next attempt uses batches of at most %d",
-                display, len(batch), pretty_byte_count(total_bytes), new_cap)
-    raise BatchStalled(
-        f"body fetch timed out ({len(batch)} message(s), {total_bytes} bytes)") from exc
+    progress.gave_up.add(msg_id)
+    _record_failure(progress, (display, msg_id), "timeout")
+    log.warning("%s: giving up on %s (UID %d, %s) after its fetch timed out; skipping it for this run",
+                display, msg_id, uid, pretty_byte_count(size))
+    raise FetchTimedOut(f"single message fetch timed out (UID {uid})") from exc
 
 
 @dataclass(frozen=True)
@@ -870,8 +694,8 @@ def _bump_failure_bucket(progress: DownloadProgress, failure: str, delta: int) -
 def _record_failure(progress: DownloadProgress, key: tuple[str, str], failure: str) -> bool:
     """Book one fetch failure, moving the bucket when the reason changed.
 
-    Returns True when the key was not already failing, so batch callers can
-    tell a new failure from a re-classified one.
+    Returns True when the key was not already failing, so callers can tell a new
+    failure from a re-classified one.
     """
     previous = progress.failures.get(key)
     if previous == failure:
@@ -896,26 +720,19 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                       should_stop: Callable[[], bool] | None = None,
                       *, written: set[str] | None = None,
                       progress: DownloadProgress | None = None,
-                      on_batch: Callable[[BatchStats], None] | None = None,
-                      on_batch_start: Callable[[InflightBatch], None] | None = None,
-                      stall: BatchStall | None = None,
-                      quota: FetchQuota | None = None,
+                      on_fetch: Callable[[float], None] | None = None,
+                      on_fetch_start: Callable[[InflightFetch], None] | None = None,
                       index_mbox: IndexWriter | None = None,
                       index_eml: IndexWriter | None = None) -> DownloadProgress:
-    """Fetch pending messages in UID batches, writing only the formats each one lacks.
+    """Fetch pending messages one at a time, writing only the formats each one lacks.
 
-    Messages are fetched once each as `(UID, RFC822.SIZE)` pairs; a batch is fully
-    parsed before any byte is written, failed UIDs are counted per bucket and never
-    counted as backed, and a stop discards the rest of the in-flight batch.
+    Messages are fetched once each by single-UID ``BODY.PEEK[]`` requests in UID
+    order (ADR 0018). A message the server does not deliver is counted in its
+    failure bucket and never as backed; a stop request discards the message whose
+    fetch is in flight and keeps everything already written.
 
-    A read timeout on a batch raises BatchStalled (when ``stall`` is tracked) so
-    the caller rebuilds the link: the same messages are retried in batches holding
-    half as many of them, and a message that still times out alone is counted in the
-    timeout bucket and skipped for the rest of the run (spec §5.7.9).
-
-    With a ``quota`` (ADR 0017) each batch waits for its declared bytes to fit the
-    process-wide in-flight budget before the request goes out and hands them back
-    once it is written; the seconds spent waiting land in ``progress.quota_wait_s``.
+    A read timeout on a message counts it in the timeout bucket, skips it for the
+    rest of the run and raises FetchTimedOut so the caller rebuilds the link.
     """
     if skip_mbox is None:
         skip_mbox = frozenset()
@@ -951,19 +768,15 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
         return progress
 
     count = len(messages)
-    ordered = sorted(((msg_id, uid, size) for msg_id, (uid, size) in messages.items()),
-                     key=lambda item: item[1])
-    if stall is not None and stall.skipped:
-        ordered = [item for item in ordered if item[0] not in stall.skipped]
+    ordered = sorted(((msg_id, uid, size) for msg_id, (uid, size) in messages.items()
+                      if msg_id not in progress.gave_up), key=lambda item: item[1])
     index_of = {msg_id: idx for idx, msg_id in enumerate(messages, start=1)}
-    batches = _plan_batches(ordered, stall.caps if stall is not None else {})
     spinner = Spinner(f"Downloading {count} new messages to {display}", nospinner, quiet=quiet)
     biggest = 0
     output_bytes = 0
     t0 = time.monotonic()
     mbox: IO[bytes] | None = None
     completed = False
-    held_bytes = 0
     try:
         if basedir is not None:
             try:
@@ -971,58 +784,40 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                 mbox = (basedir / filename).open("ab")
             except OSError as exc:
                 raise BackupWriteError(f"Failed opening {basedir / filename}: {exc}") from exc
-        for batch in batches:
+        for msg_id, uid, size in ordered:
+            if msg_id in written:
+                continue
             if should_stop is not None and should_stop():
                 progress.stopped = True
                 if not quiet:
-                    log.info("%s: stopped by request before next batch", display)
+                    log.info("%s: stopped by request before the next message", display)
                 break
-            batch_bytes = sum(size for _, _, size in batch)
-            if quota is not None:
-                waited_s = quota.acquire(batch_bytes, should_stop)
-                progress.quota_wait_s += waited_s
-                held_bytes = batch_bytes
-                if should_stop is not None and should_stop():
-                    progress.stopped = True
-                    if not quiet and waited_s > 0:
-                        log.info("%s: stopped by request while waiting for the fetch quota", display)
-                    break
-            batch_t0 = time.monotonic()
-            progress.inflight = InflightBatch(len(batch), batch_bytes, batch_t0)
-            # 调用方要用这个值换快照：下一次请求会把线程埋进 socket 读，之后再没有检查点
+            fetch_t0 = time.monotonic()
+            progress.inflight = InflightFetch(size, fetch_t0)
+            # 调用方要用这个值换快照：请求会把线程埋进 socket 读，期间没有别的检查点
             try:
-                if on_batch_start is not None:
-                    on_batch_start(progress.inflight)
+                if on_fetch_start is not None:
+                    on_fetch_start(progress.inflight)
                 try:
-                    fetched, failures = _fetch_batch(server, batch, log, display)
+                    status, entry = _fetch_body(server, uid, log, display)
                 except TimeoutError as exc:
-                    _handle_batch_timeout(exc, batch, stall, progress, log, display)
+                    _give_up_on_timeout(exc, msg_id, uid, size, progress, log, display)
             finally:
                 progress.inflight = None
-                # 超时的一批也要算进最长单批：它正是「跑了 96 分钟」那种
-                fetch_ms = (time.monotonic() - batch_t0) * 1000.0
+                # 超时的那一封也要算进最长单次取信：它正是「跑了几分钟」那种
+                fetch_ms = (time.monotonic() - fetch_t0) * 1000.0
                 if progress.max_fetch_ms is None or fetch_ms > progress.max_fetch_ms:
                     progress.max_fetch_ms = fetch_ms
             if should_stop is not None and should_stop():
                 progress.stopped = True
                 if not quiet:
-                    log.info("%s: stopped by request; discarding fetched batch", display)
+                    log.info("%s: stopped by request; discarding the fetched message", display)
                 break
-            backed_before = progress.backed
-            batch_new_failures = 0
-            for msg_id, uid, size in batch:
-                if msg_id in written:
-                    continue
-                failure = failures.get(uid)
-                key = (display, msg_id)
-                if failure is not None:
-                    if _record_failure(progress, key, failure):
-                        batch_new_failures += 1
-                    log.debug("%s: could not fetch %s (%s)", display, msg_id, failure)
-                    continue
-                entry = fetched.get(uid)
-                if entry is None:
-                    continue
+            key = (display, msg_id)
+            if status != "ok" or entry is None:
+                _record_failure(progress, key, status)
+                log.debug("%s: could not fetch %s (%s)", display, msg_id, status)
+            else:
                 previous = progress.failures.pop(key, None)
                 if previous is not None:
                     progress.fetch_failed -= 1
@@ -1032,42 +827,30 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                 output = _write_message(raw_bytes, str(meta, "utf-8", "replace"), msg_id,
                                         mbox=mbox, eml_dir=eml_dir, skip_mbox=skip_mbox,
                                         skip_eml=skip_eml, thunderbird=thunderbird, filename=filename)
-                if not output.wrote:
-                    continue
-                if output.wrote_mbox and index_mbox is not None:
-                    index_mbox.mbox_written(msg_id)
-                if output.eml_relpath is not None and index_eml is not None:
-                    index_eml.eml_written(output.eml_relpath, msg_id)
-                written.add(msg_id)
-                progress.backed += 1
-                progress.done_bytes += size
-                output_bytes += output.size
-                if output.size > biggest:
-                    biggest = output.size
-                if not compact:
-                    report_message(display, index_of[msg_id], count, output.timestamp,
-                                   output.from_value, output.subject_value, output.size, msg_id,
-                                   quiet, verbose, report, erase=spinner.erase)
-                elapsed = time.monotonic() - t0
-                rate = f" · {pretty_byte_count(int(output_bytes / elapsed))}/s" if elapsed >= 1.0 and output_bytes else ""
-                idx = index_of[msg_id]
-                status_text = (f"Downloading {display} [{progress_bar(idx, count)}] "
-                               f"{idx}/{count} · {pretty_byte_count(output_bytes)}{rate}")
-                if compact:
-                    status_text += f" | {_subject_label(output.subject_value, 40)}"
-                spinner.status(status_text)
-                spinner.spin()
-                if should_stop is not None and should_stop():
-                    progress.stopped = True
-                    if not quiet:
-                        log.info("%s: stopped by request after %d/%d messages", display, idx, count)
-                    break
-            stats = BatchStats(msgs=len(batch), bytes=batch_bytes,
-                               fetch_ms=fetch_ms,
-                               backed=progress.backed - backed_before,
-                               fetch_failed=batch_new_failures)
-            progress.batches += 1
-            progress.last_batch = stats
+                if output.wrote:
+                    if output.wrote_mbox and index_mbox is not None:
+                        index_mbox.mbox_written(msg_id)
+                    if output.eml_relpath is not None and index_eml is not None:
+                        index_eml.eml_written(output.eml_relpath, msg_id)
+                    written.add(msg_id)
+                    progress.backed += 1
+                    progress.done_bytes += size
+                    output_bytes += output.size
+                    if output.size > biggest:
+                        biggest = output.size
+                    if not compact:
+                        report_message(display, index_of[msg_id], count, output.timestamp,
+                                       output.from_value, output.subject_value, output.size, msg_id,
+                                       quiet, verbose, report, erase=spinner.erase)
+                    elapsed = time.monotonic() - t0
+                    rate = f" · {pretty_byte_count(int(output_bytes / elapsed))}/s" if elapsed >= 1.0 and output_bytes else ""
+                    idx = index_of[msg_id]
+                    status_text = (f"Downloading {display} [{progress_bar(idx, count)}] "
+                                   f"{idx}/{count} · {pretty_byte_count(output_bytes)}{rate}")
+                    if compact:
+                        status_text += f" | {_subject_label(output.subject_value, 40)}"
+                    spinner.status(status_text)
+                    spinner.spin()
             if mbox is not None:
                 try:
                     mbox.flush()
@@ -1077,17 +860,15 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                 index_mbox.batch_end(mbox.fileno() if mbox is not None else None)
             if index_eml is not None:
                 index_eml.batch_end()
-            if on_batch is not None:
-                on_batch(stats)
-            if quota is not None:
-                quota.release(held_bytes)
-                held_bytes = 0
-            if progress.stopped:
+            if on_fetch is not None:
+                on_fetch(fetch_ms)
+            if should_stop is not None and should_stop():
+                progress.stopped = True
+                if not quiet:
+                    log.info("%s: stopped by request after UID %d", display, uid)
                 break
         completed = True
     finally:
-        if quota is not None and held_bytes:
-            quota.release(held_bytes)
         if mbox is not None:
             try:
                 mbox.close()
@@ -2091,7 +1872,7 @@ def get_names(server: imaplib.IMAP4, thunderbird: bool, nospinner: bool, quiet: 
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="imapbackup", description="Incremental IMAP backup (Py3.12)")
+    p = argparse.ArgumentParser(prog="imapbackup", description="Incremental IMAP backup (Py3.14)")
     add = p.add_argument
     add('-s','--server', required=True)
     add('-u','--user', required=True)
@@ -2311,7 +2092,7 @@ def run_with_reconnect[T](
     ``operation`` receives a usable connection and owns its SELECT, UIDVALIDITY
     check and resume. Only abort/OSError/BYE are retried; every other exception
     (write errors, folder failures, auth failures, stop) propagates unchanged.
-    A BatchStalled rebuilds the link immediately without spending the
+    A FetchTimedOut rebuilds the link immediately without spending the
     consecutive-failure budget and without ``on_backoff``; a dial failure that
     follows is charged normally.
     A successful operation returns the live connection so the caller can keep
@@ -2321,7 +2102,7 @@ def run_with_reconnect[T](
     stats = stats if stats is not None else ReconnectStats()
     current = server
     failures = 0
-    exempt = False                    # 下一跳是正文超时后的刻意重建：不占预算、不退避
+    exempt = False                    # 下一跳是单封取信超时后的刻意重建：不占预算、不退避
     last_error: Exception | None = None
     while True:
         if should_stop is not None and should_stop():
@@ -2344,10 +2125,10 @@ def run_with_reconnect[T](
                 raise
             last_error = exc
             stats.last_reason = reason
-            exempt = isinstance(exc, BatchStalled)
+            exempt = isinstance(exc, FetchTimedOut)
             if exempt:
                 # 取信超时是刻意重建链路：不烧连续失败预算，也不再叠加退避，
-                # 否则几封读不动的邮件就能把整个文件夹判失败（规格 §5.7.9）
+                # 否则几封读不动的邮件就能把整个账户判失败
                 log.info("Body fetch timed out; reconnecting to continue")
             else:
                 log.warning("Connection lost (%s); reconnecting", reason)
@@ -2485,7 +2266,6 @@ def main(argv: list[str] | None = None) -> int:
             new_messages = pending_messages(remote.messages, local_mbox, local_eml)
             label = mbox_relpath if cfg.basedir is not None else eml_rel
             written: set[str] = set()
-            stall = BatchStall()
 
             def do_download(conn: imaplib.IMAP4, messages: dict[str, tuple[int, int]],
                             overwrite_now: bool) -> None:
@@ -2500,7 +2280,7 @@ def main(argv: list[str] | None = None) -> int:
                                   cfg.thunderbird, cfg.basedir, cfg.icloud, quiet=cfg.quiet, log=log,
                                   eml_dir=eml_folder_dir, skip_mbox=local_mbox, skip_eml=local_eml,
                                   foldername=display, verbose=cfg.verbose, compact=cfg.compact,
-                                  written=written, progress=progress, stall=stall,
+                                  written=written, progress=progress,
                                   index_mbox=index_mbox, index_eml=index_eml)
 
             def rescan(conn: imaplib.IMAP4) -> FolderScan:
