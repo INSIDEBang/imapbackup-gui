@@ -309,6 +309,9 @@ BACKUP_ROOT_HINT_TEXT = ("默认位置只用于预填新账户；修改它不会
                          "每个账户可在「账户」里设置自己的当前备份位置。")
 BACKUP_ROOT_SETTINGS_HINT = "（在设置页「账户」中修改）"
 ACCOUNT_BACKUP_ROOT_LABEL = "当前备份位置："
+PREVIOUS_BACKUP_ROOT_LABEL = "旧备份根目录："
+PREVIOUS_BACKUP_ROOT_HINT = ("请选择包含账号文件夹的上一层，不要选择账号文件夹本身；"
+                             "程序会在旧备份根目录后拼接邮箱地址。")
 
 # 备份预检弹窗：点「开始备份/备份所选」后先串行检测各账户连接，全过才并发同步（ADR 0011）。
 # 关闭弹窗 = 终止本次备份；密码错误弹密码补录窗（重试 / 跳过该账户）。
@@ -525,6 +528,19 @@ def widget_state(widget: tk.Widget) -> str:
     return str(widget.cget("state"))
 
 
+def _wrap_label_to_width(label: tk.Label) -> None:
+    """把说明文字的换行宽度钉在控件实际宽度，避免固定 wraplength 超出可用宽时被截断。
+
+    Args:
+        label: 已放进布局的说明 Label；宽度由容器结算，换行宽度随 `<Configure>` 追平。
+    """
+    def on_configure(event) -> None:
+        if event.width > 1 and int(label.cget("wraplength")) != event.width:
+            label.configure(wraplength=event.width)
+
+    label.bind("<Configure>", on_configure)
+
+
 def _make_equal_button_row(parent: tk.Widget, specs: list[tuple[str, Callable[[], None]]]) -> list[ttk.Button]:
     """弹窗按钮排（messagebox 口径）：同排按钮等宽、间隔精确 BTN_GAP、整排居中。
 
@@ -615,7 +631,8 @@ def new_account(default_root: str = DEFAULT_BACKUP_ROOT) -> dict:
     """新建一个账户记录：除稳定 id 外都是默认值（还没有地址、服务器与密码）。"""
     return {"id": uuid.uuid4().hex, "name": "", "user": "", "server": "",
             "ssl": DEFAULT_ACCOUNT_SSL, "port": DEFAULT_ACCOUNT_PORT,
-            "backup_root": default_root, "folders": [], "mbox": False, "eml": True}
+            "backup_root": default_root, "check_previous_root": False, "previous_backup_root": "",
+            "folders": [], "mbox": False, "eml": True}
 
 
 def parse_account(raw: object) -> dict | None:
@@ -637,6 +654,14 @@ def parse_account(raw: object) -> dict | None:
     if not isinstance(account_id, str) or not account_id:
         return None
     backup_root = raw.get("backup_root")
+    check_previous = raw.get("check_previous_root", False)
+    previous_root = raw.get("previous_backup_root", "")
+    if not isinstance(check_previous, bool):
+        logging.getLogger("gui").warning("账户 %s 的旧备份位置开关损坏，已禁用", account_id)
+        check_previous = False
+    if not isinstance(previous_root, str):
+        logging.getLogger("gui").warning("账户 %s 的旧备份位置损坏，已留空", account_id)
+        previous_root = ""
     account = {"id": account_id,
                "name": raw.get("name") if isinstance(raw.get("name"), str) else "",
                "user": raw.get("user") if isinstance(raw.get("user"), str) else "",
@@ -646,7 +671,8 @@ def parse_account(raw: object) -> dict | None:
                "mbox": raw.get("mbox") if isinstance(raw.get("mbox"), bool) else False,
                "eml": raw.get("eml") if isinstance(raw.get("eml"), bool) else True,
                "backup_root": backup_root.strip() if isinstance(backup_root, str) else "",
-               "folders": []}
+               "check_previous_root": check_previous,
+               "previous_backup_root": previous_root.strip(), "folders": []}
     cipher = raw.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
         account["password_dpapi"] = cipher
@@ -668,7 +694,10 @@ def account_record(account: dict) -> dict:
               "mbox": bool(account.get("mbox", False)),
               "eml": bool(account.get("eml", True)),
               "backup_root": account.get("backup_root", "")
-              if isinstance(account.get("backup_root"), str) else ""}
+              if isinstance(account.get("backup_root"), str) else "",
+              "check_previous_root": bool(account.get("check_previous_root", False)),
+              "previous_backup_root": account.get("previous_backup_root", "")
+              if isinstance(account.get("previous_backup_root"), str) else ""}
     cipher = account.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
         record["password_dpapi"] = cipher
@@ -1733,6 +1762,10 @@ class BackupApp:
         self._card_fits.append({"key": "root", "var": root_var, "label": self.card_root_label,
                                 "caption": root_caption, "tails": [hint_label], "group": group})
         self._bind_tip(self.card_root_label, root_var, lambda: self._card_full.get("root", ""))
+        self.card_previous_label = tk.Label(inner, text="", anchor="w", justify="left",
+                                            foreground=EMPTY_HINT_FG, wraplength=TIP_WRAP)
+        self.card_previous_label.grid(row=2, column=0, columnspan=3, sticky="w", pady=3)
+        self.card_previous_label.grid_remove()
         group.bind("<Configure>", lambda _e: self._fit_card_values())
 
         fmt_row = tk.Frame(inner)
@@ -2011,6 +2044,8 @@ class BackupApp:
         self._acct_port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         self._acct_password_var = tk.StringVar()
         self._acct_backup_root_var = tk.StringVar()
+        self._acct_check_previous_var = tk.BooleanVar(value=False)
+        self._acct_previous_root_var = tk.StringVar()
         # 行序与收件服务器那排照 foxmail 的连接设置：类型置顶，SSL 与端口并进服务器行
         tk.Label(form, text="邮箱类型：").grid(row=0, column=0, sticky="e", padx=(0, 4), pady=3)
         tk.Label(form, text=MAIL_TYPE_TEXT, anchor="w").grid(row=0, column=1, columnspan=4, sticky="w", pady=3)
@@ -2039,10 +2074,26 @@ class BackupApp:
         self._acct_backup_root_entry = self._make_backup_root_row(
             root_row, self._acct_backup_root_var, self._on_use_default_backup_root)
         form_entries.append(self._acct_backup_root_entry)
+        self._acct_check_previous = tk.Checkbutton(
+            form, text="检查旧备份位置（只读参与判重）", variable=self._acct_check_previous_var,
+            anchor="w")
+        self._acct_check_previous.grid(row=6, column=1, sticky="w", pady=3)
+        previous_row = tk.Frame(form)
+        previous_row.grid(row=7, column=1, sticky="we", pady=3)
+        self._acct_previous_root_entry, self._acct_previous_root_browse = self._make_previous_root_row(
+            previous_row, self._acct_previous_root_var, self._acct_check_previous_var,
+            self._choose_previous_backup_root)
+        form_entries.append(self._acct_previous_root_entry)
+        self._acct_previous_root_hint = tk.Label(
+            form, text=PREVIOUS_BACKUP_ROOT_HINT, anchor="w", justify="left",
+            foreground=EMPTY_HINT_FG, wraplength=320)
+        self._acct_previous_root_hint.grid(row=8, column=1, columnspan=4, sticky="we",
+                                           padx=(0, 4), pady=(0, 3))
+        _wrap_label_to_width(self._acct_previous_root_hint)
         # 保存反馈（Q5/Q9）：状态文案与保存按钮同排、贴在按钮旁 8px，约 3 秒自动消失
         # 按钮自然宽（Q8）：与弹窗按钮、messagebox 同口径，不设 width=10
         save_row = tk.Frame(form)
-        save_row.grid(row=6, column=1, sticky="w", pady=(6, 0))
+        save_row.grid(row=9, column=1, sticky="w", pady=(6, 0))
         ttk.Button(save_row, text="保存", command=self._on_account_save).pack(side="left")
         self._account_save_status = tk.Label(save_row, text="")
         self._account_save_status.pack(side="left", padx=(8, 0))
@@ -2077,11 +2128,39 @@ class BackupApp:
         entry.bind("<Button-3>", self._on_entry_context)
         return entry
 
+    def _make_previous_root_row(self, row: tk.Frame, var: tk.StringVar,
+                                check_var: tk.BooleanVar, choose: Callable) -> tuple[tk.Entry, ttk.Button]:
+        """旧备份根目录输入 + 浏览；未开启检查时两者一起禁用，已填路径保留。"""
+        tk.Label(row, text=PREVIOUS_BACKUP_ROOT_LABEL).pack(side="left")
+        entry = tk.Entry(row, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        browse = ttk.Button(row, text="浏览…", width=-1, command=choose)
+        browse.pack(side="left")
+        entry.bind("<Button-3>", self._on_entry_context)
+
+        def sync_enabled(*_args) -> None:
+            entry.configure(state="normal" if check_var.get() else "disabled")
+            browse.state(["!disabled"] if check_var.get() else ["disabled"])
+
+        check_var.trace_add("write", sync_enabled)
+        sync_enabled()
+        return entry, browse
+
     def _choose_backup_root(self, var: tk.StringVar) -> None:
         initial = var.get().strip() or self.backup_root_var.get().strip() or str(Path.home())
         chosen = filedialog.askdirectory(parent=self.root, title="选择备份保存位置", initialdir=initial)
         if chosen:
             var.set(Path(chosen).as_posix())
+
+    def _choose_previous_root_var(self, var: tk.StringVar) -> None:
+        initial = var.get().strip() or str(Path.home())
+        chosen = filedialog.askdirectory(
+            parent=self.root, title="选择旧备份根目录（包含账号文件夹的上一层）", initialdir=initial)
+        if chosen:
+            var.set(Path(chosen).as_posix())
+
+    def _choose_previous_backup_root(self) -> None:
+        self._choose_previous_root_var(self._acct_previous_root_var)
 
     def _on_use_default_backup_root(self) -> None:
         self._acct_backup_root_var.set(self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
@@ -3222,6 +3301,15 @@ class BackupApp:
         self._style_ssl_chip(self._card_labels["ssl"], values["ssl"])
         self._card_labels["port"].configure(text=values["port"])
         self._set_card_value("root", values["root"])
+        previous_text = ""
+        if account and account.get("check_previous_root") and account.get("previous_backup_root"):
+            previous_text = (f"旧备份根目录（只读参与判重，包含账号文件夹的上一层）："
+                             f"{account['previous_backup_root']}")
+        self.card_previous_label.configure(text=previous_text)
+        if previous_text:
+            self.card_previous_label.grid()
+        else:
+            self.card_previous_label.grid_remove()
         self._fit_card_values()
 
     def _set_card_value(self, key: str, text: str) -> None:
@@ -3311,6 +3399,8 @@ class BackupApp:
         self._acct_port_var.set(str(account.get("port", DEFAULT_ACCOUNT_PORT)))
         self._acct_password_var.set(PASSWORD_MASK_TEXT if account.get("password_dpapi") else "")
         self._acct_backup_root_var.set(account.get("backup_root", ""))
+        self._acct_check_previous_var.set(bool(account.get("check_previous_root", False)))
+        self._acct_previous_root_var.set(account.get("previous_backup_root", ""))
 
     def _clear_account_form(self) -> None:
         self._acct_name_var.set("")
@@ -3321,6 +3411,8 @@ class BackupApp:
         self._acct_port_var.set(DEFAULT_ACCOUNT_PORT)
         self._acct_password_var.set("")
         self._acct_backup_root_var.set("")
+        self._acct_check_previous_var.set(False)
+        self._acct_previous_root_var.set("")
 
     def _on_acct_password_key(self, event) -> None:
         """掩码保护（键盘）：会改文本的按键先清掉掩码，再让按键落进空框。
@@ -3372,6 +3464,8 @@ class BackupApp:
         port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         password_var = tk.StringVar()
         backup_root_var = tk.StringVar(value=self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
+        check_previous_var = tk.BooleanVar(value=False)
+        previous_root_var = tk.StringVar()
         body = tk.Frame(dialog)
         body.pack(fill="both", expand=True, padx=14, pady=12)
         form = tk.Frame(body)
@@ -3407,6 +3501,19 @@ class BackupApp:
         entries.append(self._make_backup_root_row(
             root_row, backup_root_var, lambda: backup_root_var.set(
                 self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)))
+        tk.Checkbutton(form, text="检查旧备份位置（只读参与判重）", variable=check_previous_var,
+                       anchor="w").grid(row=6, column=1, sticky="w", pady=3)
+        previous_row = tk.Frame(form)
+        previous_row.grid(row=7, column=1, sticky="we", pady=3)
+        previous_entry, _previous_browse = self._make_previous_root_row(
+            previous_row, previous_root_var, check_previous_var,
+            lambda: self._choose_previous_root_var(previous_root_var))
+        entries.append(previous_entry)
+        previous_hint = tk.Label(form, text=PREVIOUS_BACKUP_ROOT_HINT, anchor="w", justify="left",
+                                 foreground=EMPTY_HINT_FG, wraplength=320)
+        previous_hint.grid(row=8, column=1, columnspan=4, sticky="we",
+                           padx=(0, 4), pady=(0, 3))
+        _wrap_label_to_width(previous_hint)
 
         # 按钮排（messagebox 口径）：整排居中（用户选定），状态文案贴保存按钮左侧 8px（Q13），
         # [保存/取消] 等宽（_make_equal_button_row）；与文案同排时包一层内容宽 group 整体居中
@@ -3436,7 +3543,9 @@ class BackupApp:
                 return
             fields = {"name": name_var.get().strip(), "user": user, "server": server,
                       "ssl": bool(ssl_var.get()), "port": str(port),
-                      "backup_root": backup_root_var.get().strip()}
+                      "backup_root": backup_root_var.get().strip(),
+                      "check_previous_root": bool(check_previous_var.get()),
+                      "previous_backup_root": previous_root_var.get().strip()}
             password = password_var.get()
             cipher = _dpapi_encrypt(password) if password and sys.platform == "win32" else None
             if password and cipher is None:
@@ -3590,6 +3699,8 @@ class BackupApp:
         account["ssl"] = bool(self._acct_ssl_var.get())
         account["port"] = str(port)
         account["backup_root"] = self._acct_backup_root_var.get().strip()
+        account["check_previous_root"] = bool(self._acct_check_previous_var.get())
+        account["previous_backup_root"] = self._acct_previous_root_var.get().strip()
         self._refresh_account_list()
         self._refresh_edit_list(account["id"])
         if account["id"] == self._selected_account_id:
@@ -4872,9 +4983,16 @@ class BackupApp:
         root_dir.mkdir(parents=True, exist_ok=True)  # 不可访问/不可写的当前位置在此失败，不回退默认位置
         basedir = root_dir if v["mbox"] else None
         eml_root = root_dir if v["eml"] else None
+        previous_root = (account.get("previous_backup_root", "")
+                         if account.get("check_previous_root") else "")
+        previous_dir = Path(previous_root) if previous_root else None
+        if previous_dir is not None:
+            core.check_previous_root(previous_dir)  # 整个旧位置不可访问时连接前失败，绝不当作空目录
         cfg = self._core_config(v, basedir, eml_root)
         log.info("开始备份账户 %s（%s）：目标 %s（mbox=%s eml=%s）",
                  account_display(account), v["user"], outdir, v["mbox"], v["eml"])
+        if previous_dir is not None:
+            log.info("只读旧备份位置参与判重：%s", previous_dir)
         server = core.connect_and_login(cfg, log)
         account_dir = core.sanitize_segment(v["user"], core.EML_SEGMENT_MAX)
         # 每个账户线程用自己的连接（规格 §5.6.6）；打不开就整轮退回内容扫描
@@ -4942,15 +5060,19 @@ class BackupApp:
 
             def do_download(conn, messages, overwrite_now):
                 emit_phase("download", download_text, display)
+                # 旧位置已满足 mbox 时连空文件与索引 sink 都不创建；CLI 行为不受影响。
+                write_basedir = basedir
+                if basedir is not None and not any(mid not in plan.local_mbox for mid in messages):
+                    write_basedir = None
                 # abort() 会关掉 writer：每次重连尝试都用新的 writer
-                index_mbox = (scan_index.writer("mbox", basedir, account_dir, display, mbox_relpath,
+                index_mbox = (scan_index.writer("mbox", write_basedir, account_dir, display, mbox_relpath,
                                                 overwrite=overwrite_now)
-                              if scan_index is not None and basedir is not None else None)
+                              if scan_index is not None and write_basedir is not None else None)
                 index_eml = (scan_index.writer("eml", eml_root, account_dir, display, eml_rel,
                                                overwrite=overwrite_now)
                              if scan_index is not None and eml_root is not None else None)
                 core.download_messages(conn, label, messages, overwrite_now, True, False,
-                                       basedir, False, quiet=False, log=log,
+                                       write_basedir, False, quiet=False, log=log,
                                        eml_dir=eml_folder_dir, skip_mbox=plan.local_mbox,
                                        skip_eml=plan.local_eml, foldername=display,
                                        report=report, should_stop=stop_event.is_set,
@@ -5013,9 +5135,16 @@ class BackupApp:
                 # 两种格式各自判重：任一已选格式缺这封就算待备份，写盘时只补缺的那一份。
                 mbox_relpath = f"{account_dir}/{filename}"
                 eml_rel = f"{account_dir}/{eml_relpath}"
-                local_mbox, local_eml = core.local_snapshots(
-                    scan_index, basedir, eml_root, account_dir, display, mbox_relpath, eml_rel,
-                    overwrite=False, nospinner=True, quiet=False, log=log)
+                try:
+                    local_mbox, local_eml = core.local_snapshots(
+                        scan_index, basedir, eml_root, account_dir, display, mbox_relpath, eml_rel,
+                        overwrite=False, nospinner=True, quiet=False, log=log,
+                        previous_basedir=previous_dir if basedir is not None else None,
+                        previous_eml_root=previous_dir if eml_root is not None else None)
+                except OSError as e:
+                    folder_failures += 1
+                    log.warning("%s：旧备份位置读取失败（%s）", display, e)
+                    continue
                 new = core.pending_messages(scan.messages, local_mbox, local_eml)
                 plans.append(_FolderPlan(n, scan, local_mbox, local_eml, new))
             server_total, pending_total, pending_bytes = totals()

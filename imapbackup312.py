@@ -44,6 +44,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -898,18 +899,32 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
     return progress
 
 
-def scan_file(filename: str, overwrite: bool, nospinner: bool, basedir: Path, quiet: bool, log: logging.Logger) -> dict[str, str]:
+def scan_file(filename: str, overwrite: bool, nospinner: bool, basedir: Path, quiet: bool,
+              log: logging.Logger, *, strict: bool = False) -> dict[str, str]:
     if overwrite:
         return {}
-    fullname = basedir / filename
-    if not fullname.exists():
+    full: Path | None = basedir / filename
+    if strict:
+        try:
+            full.stat()
+        except FileNotFoundError:
+            full = None
+    else:
+        full = full if full.exists() else None
+    if full is None:
         if not quiet:
             log.info("File %s: not found", filename)
         return {}
     spinner = Spinner(f"File {filename}", nospinner, quiet=quiet)
     messages: dict[str, str] = {}
     header = 'Message-Id'
-    mbox = mailbox.mbox(fullname)
+    # create=False：旧位置即使在校验后文件被删，也绝不能由 mailbox 隐式创建。
+    try:
+        mbox = mailbox.mbox(full, create=False)
+    except mailbox.NoSuchMailboxError as exc:
+        if strict:
+            raise OSError(f"旧 mbox 输出不可读取：{full}") from exc
+        raise
     try:
         for idx, msg in enumerate(mbox):
             raw_val = msg.get(header)
@@ -945,18 +960,35 @@ class _EmlFile:
     msg_id: str
 
 
+def _walk_eml_files(folder_dir: Path, *, strict: bool) -> list[Path]:
+    if not strict:
+        return sorted(path for path in folder_dir.rglob("*" + EML_SUFFIX) if path.is_file())
+
+    def onerror(exc: OSError) -> None:
+        raise exc
+
+    paths: list[Path] = []
+    for directory, _dirs, names in os.walk(folder_dir, onerror=onerror):
+        for name in names:
+            if name.endswith(EML_SUFFIX):
+                path = Path(directory) / name
+                path.stat()
+                paths.append(path)
+    return sorted(paths)
+
+
 def _scan_eml_files(folder_dir: Path, quiet: bool, log: logging.Logger,
-                    spinner: Spinner | None = None) -> dict[str, _EmlFile]:
+                    spinner: Spinner | None = None, *, strict: bool = False) -> dict[str, _EmlFile]:
     """Read each .eml header once, returning relpath -> fingerprint + Message-Id."""
     files: dict[str, _EmlFile] = {}
-    for path in sorted(folder_dir.rglob("*" + EML_SUFFIX)):
-        if not path.is_file():
-            continue
+    for path in _walk_eml_files(folder_dir, strict=strict):
         try:
             with path.open("rb") as f:
                 head = f.read(65536)
             st = path.stat()
         except OSError as exc:
+            if strict:
+                raise
             if not quiet:
                 log.warning("Cannot read %s: %s", path, exc)
             continue
@@ -970,9 +1002,14 @@ def _scan_eml_files(folder_dir: Path, quiet: bool, log: logging.Logger,
     return files
 
 
-def _stat_eml_files(folder_dir: Path) -> dict[str, tuple[int, int]] | None:
-    """Fingerprints only; None means the tree could not be fully enumerated."""
+def _stat_eml_files(folder_dir: Path, *, strict: bool = False) -> dict[str, tuple[int, int]] | None:
+    """Fingerprints only; strict mode raises, while legacy mode returns None on failure."""
     files: dict[str, tuple[int, int]] = {}
+    if strict:
+        for path in _walk_eml_files(folder_dir, strict=True):
+            st = path.stat()
+            files[path.relative_to(folder_dir).as_posix()] = (st.st_size, st.st_mtime_ns)
+        return files
     for path in sorted(folder_dir.rglob("*" + EML_SUFFIX)):
         if not path.is_file():
             continue
@@ -984,17 +1021,29 @@ def _stat_eml_files(folder_dir: Path) -> dict[str, tuple[int, int]] | None:
     return files
 
 
-def scan_eml_dir(folder_dir: Path, overwrite: bool, nospinner: bool, quiet: bool, log: logging.Logger) -> dict[str, str]:
+def scan_eml_dir(folder_dir: Path, overwrite: bool, nospinner: bool, quiet: bool,
+                 log: logging.Logger, *, strict: bool = False) -> dict[str, str]:
     """Content-level scan mirroring scan_file(): recover Message-Ids from each .eml header block."""
     if overwrite:
         return {}
-    if not folder_dir.is_dir():
+    missing = False
+    if strict:
+        try:
+            st = folder_dir.stat()
+        except FileNotFoundError:
+            missing = True
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(f"eml 输出路径不是目录：{folder_dir}")
+    else:
+        missing = not folder_dir.is_dir()
+    if missing:
         if not quiet:
             log.info("eml folder %s: not found", folder_dir)
         return {}
     spinner = Spinner(f"Scanning eml {folder_dir.name}", nospinner, quiet=quiet)
     try:
-        records = _scan_eml_files(folder_dir, quiet, log, spinner)
+        records = _scan_eml_files(folder_dir, quiet, log, spinner, strict=strict)
     finally:
         spinner.stop()
     messages: dict[str, str] = {}
@@ -1062,9 +1111,14 @@ class _IndexSink:
     mtime_ns: int | None
 
 
+def _normalized_root(root: str | Path) -> str:
+    """Canonical local path identity for source dedupe and index keys."""
+    return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(root))))
+
+
 def _normalized_index_root(root: str | Path) -> str:
-    """Cache key for an output root: absolute and case-normalized (Windows)."""
-    return os.path.normcase(os.path.abspath(os.fspath(root)))
+    """Cache key for an output root, using the same identity as source dedupe."""
+    return _normalized_root(root)
 
 
 class IndexWriter:
@@ -1402,7 +1456,8 @@ class ScanIndex:
         return messages
 
     def local_mbox_ids(self, root: str | Path, account: str, folder: str, relpath: str,
-                       overwrite: bool, nospinner: bool, quiet: bool, log: logging.Logger) -> dict[str, str] | None:
+                       overwrite: bool, nospinner: bool, quiet: bool, log: logging.Logger,
+                       *, strict: bool = False) -> dict[str, str] | None:
         """Local mbox Message-Ids, or None when overwrite makes the local set empty."""
         t0 = time.perf_counter()
         try:
@@ -1414,11 +1469,19 @@ class ScanIndex:
                         self._handle_query_error(exc)
                 return None
             if self._disabled:
-                return scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log)
+                return scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log,
+                                 strict=strict)
             try:
                 sink = self._get_sink("mbox", root, account, folder)
-                full = Path(root) / relpath
-                if not full.exists():
+                full: Path | None = Path(root) / relpath
+                if strict:
+                    try:
+                        full.stat()
+                    except FileNotFoundError:
+                        full = None
+                else:
+                    full = full if full.exists() else None
+                if full is None:
                     if sink is not None:
                         self._delete_sink("mbox", root, account, folder)
                     self._stats.misses += 1
@@ -1436,8 +1499,10 @@ class ScanIndex:
                 if self._handle_query_error(exc):
                     self._stats.misses += 1
                     self._stats.rebuilds += 1
-                return scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log)
-            messages = scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log)
+                return scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log,
+                                 strict=strict)
+            messages = scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log,
+                                 strict=strict)
             self._stats.misses += 1
             self._stats.rebuilds += 1
             try:
@@ -1451,10 +1516,11 @@ class ScanIndex:
             self._stats.local_ms += (time.perf_counter() - t0) * 1000.0
 
     def local_eml_ids(self, root: str | Path, account: str, folder: str, relpath: str,
-                      overwrite: bool, nospinner: bool, quiet: bool, log: logging.Logger) -> dict[str, str] | None:
+                      overwrite: bool, nospinner: bool, quiet: bool, log: logging.Logger,
+                      *, strict: bool = False) -> dict[str, str] | None:
         """Local eml Message-Ids, or None when overwrite makes the local set empty."""
         t0 = time.perf_counter()
-        folder_dir = Path(root) / relpath
+        folder_dir: Path | None = Path(root) / relpath
         try:
             if overwrite:
                 if not self._disabled:
@@ -1464,17 +1530,25 @@ class ScanIndex:
                         self._handle_query_error(exc)
                 return None
             if self._disabled:
-                return scan_eml_dir(folder_dir, False, nospinner, quiet=quiet, log=log)
+                return scan_eml_dir(Path(root) / relpath, False, nospinner, quiet=quiet, log=log,
+                                    strict=strict)
             try:
                 sink = self._get_sink("eml", root, account, folder)
-                if not folder_dir.is_dir():
+                if strict:
+                    try:
+                        folder_dir.stat()
+                    except FileNotFoundError:
+                        folder_dir = None
+                else:
+                    folder_dir = folder_dir if folder_dir.is_dir() else None
+                if folder_dir is None:
                     if sink is not None:
                         self._delete_sink("eml", root, account, folder)
                     self._stats.misses += 1
                     log.info("Local index miss: %s (eml folder not found)", relpath)
                     return {}
                 if sink is not None and sink.relpath == relpath:
-                    fingerprints = _stat_eml_files(folder_dir)
+                    fingerprints = _stat_eml_files(folder_dir, strict=strict)
                     if fingerprints is not None:
                         loaded = self._load_eml_messages(sink.id, fingerprints)
                         if loaded is not None:
@@ -1485,10 +1559,11 @@ class ScanIndex:
                 if self._handle_query_error(exc):
                     self._stats.misses += 1
                     self._stats.rebuilds += 1
-                return scan_eml_dir(folder_dir, False, nospinner, quiet=quiet, log=log)
+                return scan_eml_dir(Path(root) / relpath, False, nospinner, quiet=quiet, log=log,
+                                    strict=strict)
             spinner = Spinner(f"Scanning eml {folder_dir.name}", nospinner, quiet=quiet)
             try:
-                records = _scan_eml_files(folder_dir, quiet, log, spinner)
+                records = _scan_eml_files(folder_dir, quiet, log, spinner, strict=strict)
             finally:
                 spinner.stop()
             messages: dict[str, str] = {}
@@ -1520,15 +1595,65 @@ class ScanIndex:
             self._conn.close()
 
 
+def check_previous_root(root: str | Path) -> None:
+    """Prove a configured read-only root is accessible.
+
+    Args:
+        root: Read-only backup root to inspect without modifying it.
+
+    Raises:
+        OSError: If the root is missing, is not a directory, or cannot be enumerated.
+    """
+    path = Path(root)
+    if not path.is_dir():
+        raise OSError(f"旧备份位置不可访问：{root}")
+    with os.scandir(path) as entries:
+        next(entries, None)
+
+
 def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root: Path | None,
                     account: str, folder: str, mbox_relpath: str, eml_relpath: str, *,
                     overwrite: bool, nospinner: bool, quiet: bool,
-                    log: logging.Logger) -> tuple[dict[str, str] | None, dict[str, str] | None]:
-    """Local Message-Ids for each selected output format, from the index or a content scan.
+                    log: logging.Logger, previous_basedir: Path | None = None,
+                    previous_eml_root: Path | None = None
+                    ) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Local Message-Ids per selected format, unioned across current and read-only previous roots.
 
-    A None entry means that format is not selected. When the index reports overwrite,
-    the selected sink is deliberately empty, so it becomes an empty set here.
+    A None entry means that format is not selected. Previous-root failures propagate: an
+    inaccessible source must never look like an empty directory and trigger a full download.
+
+    Args:
+        scan_index: Optional rebuildable cache; it never supplies output writers.
+        basedir: Current mbox root, or None when mbox is not selected.
+        eml_root: Current eml root, or None when eml is not selected.
+        account: Sanitized email-address account directory.
+        folder: Folder display name used by the index.
+        mbox_relpath: Account-relative mbox path.
+        eml_relpath: Account-relative eml directory path.
+        overwrite: Whether current local outputs are deliberately ignored.
+        nospinner: Disable terminal spinners.
+        quiet: Suppress informational scan output.
+        log: Logger for scan diagnostics.
+        previous_basedir: Optional read-only mbox root.
+        previous_eml_root: Optional read-only eml root.
+
+    Raises:
+        OSError: If a configured previous root or folder output cannot be read.
     """
+    previous_roots = list({_normalized_root(root): root for root in
+                           (previous_basedir, previous_eml_root) if root is not None}.values())
+    if previous_roots and not overwrite:
+        for root in previous_roots:
+            check_previous_root(root)
+
+    def selected_root(root: Path | None, previous: Path | None) -> Path | None:
+        if previous is None or overwrite:
+            return None
+        current_key = _normalized_root(root) if root is not None else None
+        return None if _normalized_root(previous) == current_key else previous
+
+    old_mbox_root = selected_root(basedir, previous_basedir)
+    old_eml_root = selected_root(eml_root, previous_eml_root)
     local_mbox: dict[str, str] | None = None
     if basedir is not None:
         if scan_index is not None:
@@ -1537,6 +1662,14 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
         else:
             local_mbox = scan_file(mbox_relpath, overwrite, nospinner, basedir,
                                    quiet=quiet, log=log)
+        if old_mbox_root is not None:
+            if scan_index is not None:
+                old = scan_index.local_mbox_ids(old_mbox_root, account, folder, mbox_relpath,
+                                                False, nospinner, quiet, log, strict=True) or {}
+            else:
+                old = scan_file(mbox_relpath, False, nospinner, old_mbox_root,
+                                quiet=quiet, log=log, strict=True)
+            local_mbox.update(old)
     local_eml: dict[str, str] | None = None
     if eml_root is not None:
         if scan_index is not None:
@@ -1545,6 +1678,14 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
         else:
             local_eml = scan_eml_dir(eml_root / eml_relpath, overwrite, nospinner,
                                      quiet=quiet, log=log)
+        if old_eml_root is not None:
+            if scan_index is not None:
+                old = scan_index.local_eml_ids(old_eml_root, account, folder, eml_relpath,
+                                               False, nospinner, quiet, log, strict=True) or {}
+            else:
+                old = scan_eml_dir(old_eml_root / eml_relpath, False, nospinner,
+                                   quiet=quiet, log=log, strict=True)
+            local_eml.update(old)
     return local_mbox, local_eml
 
 

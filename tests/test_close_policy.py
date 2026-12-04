@@ -95,6 +95,28 @@ def test_new_account_prefills_supplied_default_root():
     assert g.new_account()["backup_root"] == g.DEFAULT_BACKUP_ROOT
 
 
+def test_previous_root_defaults_and_round_trip():
+    account = g.new_account("D:\\current")
+    assert account["check_previous_root"] is False
+    assert account["previous_backup_root"] == ""
+    account.update({"check_previous_root": True, "previous_backup_root": " E:\\old "})
+    record = g.account_record(account)
+    assert record["check_previous_root"] is True
+    assert g.parse_account(record)["previous_backup_root"] == "E:\\old"
+
+
+def test_corrupt_previous_root_fields_disable_the_source(tmp_path, monkeypatch, caplog):
+    app = settings_reader(tmp_path, monkeypatch)
+    g.COLUMN_CONFIG_PATH.write_text(json.dumps({
+        "version": 3, "accounts": [{"id": "bad", "backup_root": "D:\\current",
+                                    "check_previous_root": "yes", "previous_backup_root": 42}],
+    }), encoding="utf-8")
+    account = app._read_ui_settings()["accounts"][0]
+    assert account["check_previous_root"] is False
+    assert account["previous_backup_root"] == ""
+    assert len(caplog.records) == 2
+
+
 def test_downloads_known_folder_is_preferred(monkeypatch):
     import ctypes
     from pathlib import Path

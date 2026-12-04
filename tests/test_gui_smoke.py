@@ -20,6 +20,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -2859,6 +2860,54 @@ def test_account_backup_root_browse_changes_only_the_form(app, monkeypatch):
     app._load_account_form(account)
 
 
+def test_previous_root_form_save_and_readonly_card(app, monkeypatch):
+    account = current_account(app)
+    app._refresh_edit_list(account["id"])
+    app._acct_check_previous_var.set(False)
+    assert is_disabled(app._acct_previous_root_entry)
+    assert is_disabled(app._acct_previous_root_browse)
+    app._acct_previous_root_var.set("D:/kept")
+    app._acct_check_previous_var.set(True)
+    assert not is_disabled(app._acct_previous_root_entry)
+    assert not is_disabled(app._acct_previous_root_browse)
+    titles = []
+
+    def choose(**_kwargs):
+        titles.append(_kwargs["title"])
+        return "D:\\old"
+
+    monkeypatch.setattr(g.filedialog, "askdirectory", choose)
+    app._choose_previous_backup_root()
+    assert "上一层" in titles[0]
+    assert app._acct_previous_root_var.get() == "D:/old"
+    app._on_account_save()
+    assert account["check_previous_root"] is True
+    assert account["previous_backup_root"] == "D:/old"
+    app._render_card(account)
+    assert "只读参与判重" in app.card_previous_label.cget("text")
+    assert "上一层" in app.card_previous_label.cget("text")
+    assert "D:/old" in app.card_previous_label.cget("text")
+    app._acct_check_previous_var.set(False)
+    assert is_disabled(app._acct_previous_root_entry)
+    assert is_disabled(app._acct_previous_root_browse)
+    assert app._acct_previous_root_var.get() == "D:/old"
+    account["check_previous_root"] = False
+    app._render_card(account)
+    assert app.card_previous_label.cget("text") == ""
+    assert app.card_previous_label.winfo_manager() == ""
+    # 说明文字按表单实际宽度换行：固定 wraplength 超出可用宽时会被截断（用户报障）
+    app._show_page(g.PAGE_SETTINGS)
+    try:
+        app.root.update()
+        hint = app._acct_previous_root_hint
+        assert hint.winfo_width() > 1
+        assert int(hint.cget("wraplength")) == hint.winfo_width()
+        assert hint.winfo_reqwidth() <= hint.winfo_width()
+    finally:
+        app._show_page(g.PAGE_BACKUP)
+        app._render_account_detail()
+
+
 def test_accounts_v1_settings_migrate_to_accounts(app, monkeypatch, tmp_path):
     """v1（单账号 config 节）经 v2 迁到 v3：账号继承 outdir，其余节保留。"""
     config = tmp_path / "treeview-columns.json"
@@ -3262,19 +3311,34 @@ def test_launch_uses_each_account_path_snapshot(app, monkeypatch):
     first = g.new_account("D:\\first")
     first.update({"user": "one@example.com", "server": "imap.example.com", "password": "p"})
     second = g.new_account("D:\\second")
-    second.update({"user": "two@example.com", "server": "imap.example.com", "password": "p"})
+    second.update({"user": "two@example.com", "server": "imap.example.com", "password": "p",
+                   "check_previous_root": True, "previous_backup_root": "D:\\old"})
     app.accounts.extend([first, second])
     calls = {}
+    previous_calls = {}
 
     def fake_backup(account, outdir, eq, _log, _stop):
         calls[account["id"]] = outdir
+        previous_calls[account["id"]] = account["previous_backup_root"]
         first["backup_root"] = "D:\\changed-during-run"
+        second["previous_backup_root"] = "D:\\changed-old"
         eq.put(("account_done", account["id"], 0, 0, 0.1, False, 0, 0, 0, 0, 0, 0))
 
-    monkeypatch.setattr(g.threading, "Thread", lambda *a, **k: sync_thread(*a, **k))
+    pending_threads = []
+
+    def deferred_thread(target=None, args=(), **_kwargs):
+        pending_threads.append((target, args))
+        return SimpleNamespace(start=lambda: None)
+
+    monkeypatch.setattr(g.threading, "Thread", deferred_thread)
     monkeypatch.setattr(app, "_backup_account", fake_backup)
     app._launch_accounts([first["id"], second["id"]])
+    first["backup_root"] = "D:\\changed-before-worker"
+    second["previous_backup_root"] = "D:\\changed-old-before-worker"
+    for target, args in pending_threads:
+        target(*args)
     assert calls == {first["id"]: "D:\\first", second["id"]: "D:\\second"}
+    assert previous_calls[second["id"]] == "D:\\old"
     events = []
     while not app.events.empty():
         events.append(app.events.get_nowait())
@@ -3307,6 +3371,94 @@ def test_workers_write_to_distinct_or_shared_roots_with_email_directories(app, m
                             g.threading.Event())
     assert (shared / "distinct-a-0@example.com" / "INBOX.mbox").is_file()
     assert (shared / "distinct-b-0@example.com" / "INBOX.mbox").is_file()
+
+
+def _previous_root_snapshot(root):
+    return {p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in root.rglob("*")}
+
+
+def _write_previous_eml(root, user, msg_id):
+    folder = root / user / "INBOX"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{msg_id.strip('<>')}.eml").write_bytes(
+        f"From: sender@example.com\r\nMessage-Id: {msg_id}\r\n\r\nbody\r\n".encode())
+
+
+def test_worker_previous_eml_skips_without_fetch_or_old_root_changes(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("oldeml", 2)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("oldeml")
+    account.update({"mbox": False, "eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    for mid in _seen:
+        _write_previous_eml(previous, account["user"], mid)
+    before = _previous_root_snapshot(previous)
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    assert server.body_fetches == []
+    assert _previous_root_snapshot(previous) == before
+    assert list(current.rglob("*.eml")) == []
+
+
+def test_worker_previous_eml_dual_format_fetches_once_only_writes_current_mbox(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("oldboth", 2)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("oldboth")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    for mid in seen:
+        _write_previous_eml(previous, account["user"], mid)
+    before = _previous_root_snapshot(previous)
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    assert [uid for batch in server.body_fetches for uid in batch] == [1, 2]
+    assert (current / account["user"] / "INBOX.mbox").is_file()
+    assert list(current.rglob("*.eml")) == []
+    assert _previous_root_snapshot(previous) == before
+
+
+def test_worker_unreadable_previous_root_fails_before_connect(app, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(g.core, "connect_and_login",
+                        lambda _cfg, _log: calls.append(1) or UidFetchServer({}, folders=("INBOX",)))
+    account = _worker_account("offline")
+    account.update({"check_previous_root": True,
+                    "previous_backup_root": str(tmp_path / "missing")})
+    with pytest.raises(OSError, match="旧备份位置不可访问"):
+        app._backup_account(account, str(tmp_path / "current"), app.events,
+                            logging.getLogger("test.previous"), g.threading.Event())
+    assert calls == []
+
+
+def test_worker_previous_folder_read_failure_never_downloads_that_folder(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("badold", 1)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("badold")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    _write_previous_eml(previous, account["user"], next(iter(seen)))
+    original = Path.open
+
+    def denied(self, *args, **kwargs):
+        if self.suffix == ".eml" and previous in self.parents:
+            raise PermissionError("denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied)
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    assert server.body_fetches == []
+    assert list(current.rglob("*.eml")) == []
 
 
 def test_launch_missing_account_path_fails_without_default_fallback(app, monkeypatch):
@@ -4880,14 +5032,29 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     def drive():
         dialog = titled_toplevel(app, g.NEW_ACCOUNT_DLG_TITLE)
         entries = [w for w in descendants(dialog) if isinstance(w, tk.Entry)]
-        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码/当前备份位置
+        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码/当前备份位置/旧备份位置
         seen["default_root"] = entries[5].get()
+        seen["previous_initially_disabled"] = is_disabled(entries[6])
+        previous_browse = next(w for w in entries[6].master.winfo_children() if isinstance(w, ttk.Button))
+        seen["previous_browse_initially_disabled"] = is_disabled(previous_browse)
+        check_previous = next(w for w in descendants(dialog) if isinstance(w, tk.Checkbutton)
+                              and "检查旧备份位置" in str(w.cget("text")))
+        previous_hint = next(w for w in descendants(dialog) if isinstance(w, tk.Label)
+                             and "上一层" in str(w.cget("text")))
+        seen["previous_hint"] = str(previous_hint.cget("text"))
+        check_previous.invoke()
+        seen["previous_enabled_after_check"] = not (
+            is_disabled(entries[6]) or is_disabled(previous_browse))
+        check_previous.invoke()
         save = next(w for w in descendants(dialog)
                     if isinstance(w, ttk.Button) and str(w.cget("text")) == "保存")
         cancel = next(w for w in descendants(dialog)
                       if isinstance(w, ttk.Button) and str(w.cget("text")) == g.CANCEL_BTN_TEXT)
         status = next(w for w in save.master.master.winfo_children() if isinstance(w, tk.Label))
         app.root.update()
+        seen["hint_fits"] = (previous_hint.winfo_width() > 1
+                             and int(previous_hint.cget("wraplength")) == previous_hint.winfo_width()
+                             and previous_hint.winfo_reqwidth() <= previous_hint.winfo_width())
         seen["equal_width"] = abs(save.winfo_width() - cancel.winfo_width()) <= 2   # messagebox 口径（Q4）
         seen["gap"] = cancel.winfo_rootx() - (save.winfo_rootx() + save.winfo_width())
         seen["focus_is_save"] = button_focus_requests[-1:] == [save]   # 校验请求，不赌前台归属
@@ -4905,8 +5072,12 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
 
     app.root.after(0, drive)
     app._on_account_add()
-    assert seen["entry_count"] == 6, seen
+    assert seen["entry_count"] == 7, seen
     assert seen["default_root"] == app.backup_root_var.get()
+    assert seen["previous_initially_disabled"] and seen["previous_browse_initially_disabled"]
+    assert seen["previous_enabled_after_check"]
+    assert "上一层" in seen["previous_hint"] and "不要选择账号文件夹本身" in seen["previous_hint"]
+    assert seen["hint_fits"]
     assert seen["equal_width"] and seen["gap"] == g.BTN_GAP, seen   # messagebox 口径（Q4）
     assert seen["focus_is_save"] is True                            # 默认按钮 = 保存（Q6/Q9）
     assert seen["fail_text"] == g.SAVE_STATUS_FAIL_PREFIX + "请填写邮箱地址。"
@@ -4915,6 +5086,8 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     account = current_account(app)
     assert account["name"] == "弹窗账户" and account["user"] == "popup@example.com"
     assert account["backup_root"] == app.backup_root_var.get()
+    assert account["check_previous_root"] is False
+    assert account["previous_backup_root"] == ""
     assert account["id"] == app._editing_account_id   # 进列表并选中（Q13）
     assert loaded and loaded[-1] == account["id"]
 

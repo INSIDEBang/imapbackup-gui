@@ -44,8 +44,9 @@ def scan(td, basedir=True, eml=True, overwrite=False):
 def download(td, new, local_mbox, local_eml, basedir=True, eml=True):
     """Drive the real download path with a fake server; returns the server used."""
     srv = server()
+    write_mbox = basedir and (local_mbox is None or any(mid not in local_mbox for mid in new))
     core.download_messages(srv, "acct/INBOX.mbox", new, False, True, False,
-                           td if basedir else None, False, True, LOG,
+                           td if write_mbox else None, False, True, LOG,
                            eml_dir=td / "acct" / "INBOX" if eml else None,
                            skip_mbox=local_mbox, skip_eml=local_eml, foldername="INBOX")
     return srv
