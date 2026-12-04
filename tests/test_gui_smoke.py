@@ -2766,15 +2766,18 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
         account["password_dpapi"] = g._dpapi_encrypt("密päss")
     load_folders(app, NAMES)     # 勾选按账户记录恢复：INBOX 在树上就是勾上的
     assert row_by(app, "INBOX")["var"].get()
-    app.backup_root_var.set("D:\\bob 备份")
+    account["backup_root"] = "D:\\bob 备份"
+    app.backup_root_var.set("D:\\默认位置")
     app._save_column_config()
     assert app._column_config_loaded
 
     saved = json.loads(config.read_text(encoding="utf-8"))
     assert saved["version"] == g.UI_SETTINGS_VERSION
-    assert saved["backup_root"] == "D:\\bob 备份"
+    assert saved["default_backup_root"] == "D:\\默认位置"
+    assert "backup_root" not in saved
     assert saved["selected_account"] == account["id"]
     record = saved["accounts"][0]
+    assert record["backup_root"] == "D:\\bob 备份"
     assert (record["name"], record["user"], record["server"]) == ("公司", "bob@example.com", "imap.corp.com")
     assert record["ssl"] is False and record["port"] == "1143"
     assert record["mbox"] is True and record["eml"] is False
@@ -2785,13 +2788,14 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
 
     # 重读（等价于重启后的解析）：字段逐个回到账户记录
     reloaded = app._read_ui_settings()
-    assert reloaded["backup_root"] == "D:\\bob 备份"
+    assert reloaded["default_backup_root"] == "D:\\默认位置"
     assert reloaded["selected_account"] == account["id"]
     parsed = reloaded["accounts"][0]
     assert (parsed["name"], parsed["user"], parsed["server"], parsed["port"]) == (
         "公司", "bob@example.com", "imap.corp.com", "1143")
     assert parsed["ssl"] is False and parsed["mbox"] is True and parsed["eml"] is False
     assert parsed["folders"] == ["INBOX"]
+    assert parsed["backup_root"] == "D:\\bob 备份"
     if DPAPI_OK:
         assert g._dpapi_decrypt(parsed["password_dpapi"]) == "密päss"
 
@@ -2815,8 +2819,48 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
     app._render_account_detail()
 
 
+def test_account_backup_root_form_uses_default_only_for_the_edited_account(app, monkeypatch):
+    account = current_account(app)
+    previous_default = app.backup_root_var.get()
+    other = g.new_account("D:\\other")
+    other.update({"user": "path@example.com", "server": "imap.example.com"})
+    app.accounts.append(other)
+    original = account["backup_root"]
+    app.backup_root_var.set("D:\\new-default")
+    assert account["backup_root"] == original and other["backup_root"] == "D:\\other"
+
+    app._refresh_edit_list(account["id"])
+    app._acct_backup_root_var.set("D:\\unsaved")
+    app._on_use_default_backup_root()
+    assert app._acct_backup_root_var.get() == "D:\\new-default"
+    assert account["backup_root"] == original
+    monkeypatch.setattr(app, "_maybe_load_folders", lambda *_a: None)
+    app._on_account_save()
+    assert account["backup_root"] == "D:\\new-default"
+    assert other["backup_root"] == "D:\\other"
+    assert app._card_full["root"] == "D:\\new-default"
+
+    app.accounts.remove(other)
+    app._states.pop(other["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+    app._refresh_edit_list(account["id"])
+    app.backup_root_var.set(previous_default)
+
+
+def test_account_backup_root_browse_changes_only_the_form(app, monkeypatch):
+    account = current_account(app)
+    app._refresh_edit_list(account["id"])
+    original = account["backup_root"]
+    monkeypatch.setattr(g.filedialog, "askdirectory", lambda **_kw: "D:\\chosen")
+    app._choose_backup_root(app._acct_backup_root_var)
+    assert app._acct_backup_root_var.get() == "D:/chosen"
+    assert account["backup_root"] == original
+    app._load_account_form(account)
+
+
 def test_accounts_v1_settings_migrate_to_accounts(app, monkeypatch, tmp_path):
-    """v1（单账号 config 节）迁到 v2：账号成列表首项，outdir 变 backup_root，其余节保留。"""
+    """v1（单账号 config 节）经 v2 迁到 v3：账号继承 outdir，其余节保留。"""
     config = tmp_path / "treeview-columns.json"
     widths = {name: int(app.tree.column(name, "minwidth")) + 21 for name in app.tree["columns"]}
     legacy = {
@@ -2835,13 +2879,14 @@ def test_accounts_v1_settings_migrate_to_accounts(app, monkeypatch, tmp_path):
     parsed = app._read_ui_settings()
     assert parsed["version"] == g.UI_SETTINGS_VERSION
     assert parsed["columns"] == widths
-    assert parsed["backup_root"] == "E:\\旧备份"
+    assert parsed["default_backup_root"] == g.DEFAULT_BACKUP_ROOT
     assert parsed[g.CLOSE_ACTION_KEY] == g.CLOSE_ACTION_TRAY
     assert parsed["window"] == legacy["window"]
     assert len(parsed["accounts"]) == 1
     account = parsed["accounts"][0]
     assert account["user"] == "old@example.com" and account["server"] == "imap.old.com"
     assert account["ssl"] is False and account["port"] == "1143"
+    assert account["backup_root"] == "E:\\旧备份"
     assert account["folders"] == [] and account["mbox"] is False and account["eml"] is True
     assert parsed["selected_account"] == account["id"]
     if DPAPI_OK:
@@ -2869,7 +2914,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
     warnings.clear()
     config.write_text(json.dumps({
         "version": g.UI_SETTINGS_VERSION,
-        "backup_root": 42,
+        "default_backup_root": 42,
         "accounts": [
             {"user": "no-id@example.com"},                       # 缺稳定 id：跳过
             {"id": "keep", "user": 42, "server": "imap.ok.com", "ssl": "yes", "port": 993,
@@ -2877,7 +2922,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
         ],
     }), encoding="utf-8")
     parsed = app._read_ui_settings()
-    assert parsed["backup_root"] is None                      # 非字符串回退默认
+    assert parsed["default_backup_root"] == g.DEFAULT_BACKUP_ROOT  # 非字符串回退默认
     assert len(parsed["accounts"]) == 1
     account = parsed["accounts"][0]
     assert account["user"] == ""                              # 非字符串，回落默认
@@ -2886,6 +2931,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
     assert account["port"] == g.DEFAULT_ACCOUNT_PORT          # int 不是 str，回落默认
     assert account["folders"] == ["INBOX"]                    # 只留非空字符串
     assert account["mbox"] is False                           # "yes" 不是 bool，回落默认
+    assert account["backup_root"] == ""                       # 缺失路径留空，不静默套默认
     assert parsed["selected_account"] == "keep"               # 选中的就是留下的那个
 
 
@@ -2899,7 +2945,7 @@ def test_backup_detail_has_no_entry_widgets(app):
     entries = [w for w in walk(app.backup_page) if isinstance(w, tk.Entry)]
     assert entries == [], entries
     assert current_account(app) is not None
-    assert app.card_root_label.cget("text") == app.backup_root_var.get().strip()
+    assert app._card_full["root"] == current_account(app)["backup_root"]
 
     # 卡片不再有密码行（密码只在设置页表单里维护）；SSL 是色块 chip，与端口同排在收件服务器行，
     # 放不下时 _layout_conn_row 把它们挪到第二行（见 test_conn_row_wraps_when_tight）
@@ -2927,7 +2973,7 @@ def test_format_checkboxes_are_per_account(app):
     app._refresh_account_list()
     app._switch_account(second["id"])
     assert app.mbox_var.get() is False and app.eml_var.get() is True   # 新账户默认 mbox 关、eml 开
-    assert app.card_root_label.cget("text") == app.backup_root_var.get().strip()
+    assert app._card_full["root"] == current_account(app)["backup_root"]
 
     app._switch_account(first["id"])
     assert app.mbox_var.get() is True and app.eml_var.get() is False   # 切回来还是它自己的勾选
@@ -3125,7 +3171,6 @@ def test_backup_selected_runs_only_checked_accounts(app, monkeypatch):
     started: list[list[str]] = []
     monkeypatch.setattr(app, "_begin_preflight", started.append)
     monkeypatch.setattr(app, "_account_credentials", lambda account, warn=True: {"server": "s"})
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
     box = FakeBox()
     monkeypatch.setattr(g, "messagebox", box)
 
@@ -3213,6 +3258,87 @@ def test_launch_runs_accounts_concurrently_and_isolates_failures(app, monkeypatc
     app._on_active_set_changed()
 
 
+def test_launch_uses_each_account_path_snapshot(app, monkeypatch):
+    first = g.new_account("D:\\first")
+    first.update({"user": "one@example.com", "server": "imap.example.com", "password": "p"})
+    second = g.new_account("D:\\second")
+    second.update({"user": "two@example.com", "server": "imap.example.com", "password": "p"})
+    app.accounts.extend([first, second])
+    calls = {}
+
+    def fake_backup(account, outdir, eq, _log, _stop):
+        calls[account["id"]] = outdir
+        first["backup_root"] = "D:\\changed-during-run"
+        eq.put(("account_done", account["id"], 0, 0, 0.1, False, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(g.threading, "Thread", lambda *a, **k: sync_thread(*a, **k))
+    monkeypatch.setattr(app, "_backup_account", fake_backup)
+    app._launch_accounts([first["id"], second["id"]])
+    assert calls == {first["id"]: "D:\\first", second["id"]: "D:\\second"}
+    events = []
+    while not app.events.empty():
+        events.append(app.events.get_nowait())
+    for event in events:
+        app._handle_event(event)
+    app.accounts[:] = [a for a in app.accounts if a["id"] not in {first["id"], second["id"]}]
+    for account in (first, second):
+        app._states.pop(account["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+
+
+def test_workers_write_to_distinct_or_shared_roots_with_email_directories(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("roots", 1)
+    monkeypatch.setattr(g.core, "connect_and_login",
+                        lambda _cfg, _log: UidFetchServer(dict(raw), folders=("INBOX",)))
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    accounts = [_worker_account("distinct-a"), _worker_account("distinct-b")]
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for account, root in zip(accounts, roots, strict=True):
+        app._backup_account(account, str(root), app.events, logging.getLogger("test.roots"),
+                            g.threading.Event())
+    assert (roots[0] / "distinct-a-0@example.com" / "INBOX.mbox").is_file()
+    assert (roots[1] / "distinct-b-0@example.com" / "INBOX.mbox").is_file()
+    assert not (roots[0] / "distinct-b-0@example.com").exists()
+
+    shared = tmp_path / "shared"
+    for account in accounts:
+        app._backup_account(account, str(shared), app.events, logging.getLogger("test.roots"),
+                            g.threading.Event())
+    assert (shared / "distinct-a-0@example.com" / "INBOX.mbox").is_file()
+    assert (shared / "distinct-b-0@example.com" / "INBOX.mbox").is_file()
+
+
+def test_launch_missing_account_path_fails_without_default_fallback(app, monkeypatch):
+    account = g.new_account("")
+    account.update({"user": "missing@example.com", "server": "imap.example.com", "password": "p"})
+    app.accounts.append(account)
+    valid = g.new_account("D:\\valid")
+    valid.update({"user": "valid@example.com", "server": "imap.example.com", "password": "p"})
+    app.accounts.append(valid)
+    called = []
+
+    def fake_backup(_account, _root, eq, _log, _stop):
+        called.append(_account["id"])
+        eq.put(("account_done", _account["id"], 0, 0, 0.1, False, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(app, "_backup_account", fake_backup)
+    app._launch_accounts([account["id"], valid["id"]])
+    assert called == [valid["id"]]
+    assert account["id"] not in app._cycle["ids"]
+    assert app._state(account["id"])["run_phase"] == g.PHASE_IDLE
+    events = []
+    while not app.events.empty():
+        events.append(app.events.get_nowait())
+    assert ("account_failed", account["id"], "未设置当前备份位置") in events
+    app.accounts.remove(account)
+    app.accounts.remove(valid)
+    app._states.pop(account["id"], None)
+    app._states.pop(valid["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+
+
 def test_stop_all_does_not_touch_an_unaffected_account(app):
     """右下停止只停选中账户：另一活动账户的信号不被置位、阶段不变。"""
     other = g.new_account()
@@ -3275,6 +3401,18 @@ def test_backup_account_uses_email_for_the_account_directory(app, monkeypatch, t
     assert scanned["dir"] == "a@example.com", scanned
     assert scanned["label"] == "a@example.com/INBOX.mbox", scanned
     assert "工作邮箱" not in str(scanned)
+
+
+def test_backup_account_unusable_current_root_fails_before_connecting(app, monkeypatch, tmp_path):
+    account = _worker_account("unusable-root")
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_bytes(b"file")
+    connected = []
+    monkeypatch.setattr(g.core, "connect_and_login", lambda *a: connected.append(a))
+    with pytest.raises(OSError):
+        app._backup_account(account, str(blocked), app.events, logging.getLogger("test"),
+                            g.threading.Event())
+    assert connected == []
 
 
 def test_backup_account_emits_structured_phases_and_byte_counts(app, monkeypatch, tmp_path):
@@ -4742,7 +4880,8 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     def drive():
         dialog = titled_toplevel(app, g.NEW_ACCOUNT_DLG_TITLE)
         entries = [w for w in descendants(dialog) if isinstance(w, tk.Entry)]
-        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码
+        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码/当前备份位置
+        seen["default_root"] = entries[5].get()
         save = next(w for w in descendants(dialog)
                     if isinstance(w, ttk.Button) and str(w.cget("text")) == "保存")
         cancel = next(w for w in descendants(dialog)
@@ -4766,7 +4905,8 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
 
     app.root.after(0, drive)
     app._on_account_add()
-    assert seen["entry_count"] == 5, seen
+    assert seen["entry_count"] == 6, seen
+    assert seen["default_root"] == app.backup_root_var.get()
     assert seen["equal_width"] and seen["gap"] == g.BTN_GAP, seen   # messagebox 口径（Q4）
     assert seen["focus_is_save"] is True                            # 默认按钮 = 保存（Q6/Q9）
     assert seen["fail_text"] == g.SAVE_STATUS_FAIL_PREFIX + "请填写邮箱地址。"
@@ -4774,6 +4914,7 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     assert seen["ok_text"] == g.SAVE_STATUS_OK_TEXT and seen["ok_fg"] == g.STATUS_OK_FG
     account = current_account(app)
     assert account["name"] == "弹窗账户" and account["user"] == "popup@example.com"
+    assert account["backup_root"] == app.backup_root_var.get()
     assert account["id"] == app._editing_account_id   # 进列表并选中（Q13）
     assert loaded and loaded[-1] == account["id"]
 
@@ -4903,12 +5044,27 @@ def test_account_row_status_icons_follow_phases_and_ttl(app, monkeypatch):
     set_phase(app, aid, g.PHASE_IDLE)
 
 
+def test_manual_start_requires_the_account_current_root(app, monkeypatch):
+    account = current_account(app)
+    original = account["backup_root"]
+    started = []
+    monkeypatch.setattr(app, "_begin_preflight", started.append)
+    box = FakeBox()
+    monkeypatch.setattr(g, "messagebox", box)
+    try:
+        account["backup_root"] = ""
+        app._on_start()
+        assert started == [] and box.warnings
+        assert "当前备份位置" in box.warnings[-1][1]
+    finally:
+        account["backup_root"] = original
+
+
 def test_done_cooldown_skips_batch_but_not_single_start(app, monkeypatch):
     """完成冷却：批量入口跳过该账户并提示，到期后纳入；右下「开始备份」始终绕过冷却。"""
     aid = app._selected_account_id
     started: list[list[str]] = []
     monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
     box = FakeBox()
     monkeypatch.setattr(g, "messagebox", box)
     state = app._state(aid)
@@ -4946,7 +5102,6 @@ def test_backup_selected_appends_only_the_new_account_while_others_run(app, monk
     started: list[list[str]] = []
     monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
     monkeypatch.setattr(app, "_account_credentials", lambda account, warn=True: {"server": "s"})
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
 
     set_phase(app, first["id"], g.PHASE_BACKING)
     app._on_start_selected()
@@ -5251,7 +5406,8 @@ def _diag_account(app, tag: str, **extra) -> dict:
     """登记一个最小账户（只备份 INBOX 到 mbox），显示名刻意不同于邮箱地址。"""
     account = {"id": f"acc-diag-{tag}", "name": f"名称-{tag}", "user": f"{tag}@example.com",
                "server": "imap.example.com", "ssl": True, "port": "993", "password": "p",
-               "folders": ["INBOX"], "mbox": True, "eml": False}
+               "folders": ["INBOX"], "mbox": True, "eml": False,
+               "backup_root": g.DEFAULT_BACKUP_ROOT}
     account.update(extra)
     app.accounts.append(account)
     app._state(account["id"])

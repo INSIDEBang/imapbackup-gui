@@ -64,7 +64,7 @@ python imapbackup312.py --help
 python imapbackup_gui.py
 ```
 
-A single-window front-end for people who would rather not use a terminal: manage your accounts (name, address, server, SSL, port, password) in the Settings page, pick one in the list on the left of the backup page and connect to load that account's folder tree (collapsible, with cascade-selectable checkboxes), choose the mbox/eml output format, then start the backup and watch each message appear in the table with live server/pending/backed counts. "备份所选" runs every checked account in list order (accounts are checked by default; the row checkboxes plus 全选/反选/清空 pick the set); each account keeps its own folders, message list and progress, and one failing account does not stop the others. Stop is cooperative (it finishes the current message), reruns are incremental, and the app data goes to `%LOCALAPPDATA%\imapbackup-gui\`: daily logs under `log\`, per-user UI settings, and the rebuildable local scan index under `index\`. Passwords are stored in the settings file encrypted with the Windows DPAPI (current user, current machine only), never in plain text. It runs the same backup code as the CLI above, so the two never drift apart. The interface text is Chinese.
+A single-window front-end for people who would rather not use a terminal: manage your accounts (name, address, server, SSL, port, password, and each account's own backup location) in the Settings page, pick one in the list on the left of the backup page and connect to load that account's folder tree (collapsible, with cascade-selectable checkboxes), choose the mbox/eml output format, then start the backup and watch each message appear in the table with live server/pending/backed counts. "备份所选" runs every checked account in list order (accounts are checked by default; the row checkboxes plus 全选/反选/清空 pick the set); each account keeps its own folders, message list and progress, and one failing account does not stop the others. Stop is cooperative (it finishes the current message), reruns are incremental, and the app data goes to `%LOCALAPPDATA%\imapbackup-gui\`: daily logs under `log\`, per-user UI settings, and the rebuildable local scan index under `index\`. Passwords are stored in the settings file encrypted with the Windows DPAPI (current user, current machine only), never in plain text. It runs the same backup code as the CLI above, so the two never drift apart. The interface text is Chinese.
 
 ## What Changed in 1.5.2 (Experimental Python 3.12 modernization)
 
@@ -82,6 +82,13 @@ A single-window front-end for people who would rather not use a terminal: manage
 ## Fork Notes (imapbackup-gui)
 
 This fork adds capabilities on top of upstream and ships as a per-user Windows installer for non-technical colleagues. The CLI remains fully usable on its own.
+
+**Per-account backup locations (upcoming, not yet released)**
+
+* Backup output moves from one shared root to a per-account setting: each account carries its own backup location in the settings file (version 3), the Settings page's "账户" form gets a 当前备份位置 row (path, browse, use-default), and the "备份" category only holds the default location that prefills new accounts. The shared-root wording in the 1.6.1 notes below describes the released behavior; this model replaces it in the next release (ADR 0019).
+* Migration is one-way and read-time only, v1 → v2 → v3: the old shared root is copied to every account, and the migration rewrites settings only — it never touches mail files. A corrupt account path is kept empty with a warning instead of silently falling back to the default location (the Windows known Downloads folder's 邮件备份 subfolder, falling back to `home\Downloads\邮件备份` when that cannot be resolved).
+* Runs validate the path before connecting: a manual start warns on an empty path, skipped accounts are listed up front, and a backup worker creates the output directory before signing in, so an unusable location fails before any IMAP connection — with no default fallback. Each worker uses the path snapshot taken at launch, so changing a path mid-run only affects the next run. Different accounts may share one root (account sub-directories are still named by email address, so backups never mix), and changing a location never moves existing mail.
+* The planned-but-not-yet-implemented extras (read-only previous backup root, automatic/scheduled backups, message-size display, disk-space protection, removing the completion cooldown) are not part of this change.
 
 ## What Changed in 1.6.1 (fork)
 

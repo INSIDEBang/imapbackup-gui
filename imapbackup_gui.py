@@ -8,8 +8,9 @@ Design decisions live in docs/adr/ and CONTEXT.md; the issue trail is under
    no core logic is copied.
  - Accounts (name/address/server/SSL/port/DPAPI-encrypted password, folder and
    format choices) live in the settings page; the backup page shows the selected
-   account's detail read-only and runs one account at a time, or all of them in
-   list order (ADR 0010). The account directory name is always the email address.
+   account's detail read-only and runs accounts independently (ADR 0012), each
+   from its own backup-root snapshot (ADR 0019). The account directory name is
+   always the email address.
  - All IMAP work runs on a worker thread; UI updates flow through a queue polled
    by Tk's after() — widgets are never touched off the main thread.
  - Per-message rows come from the structured report dict; Stop uses the
@@ -17,7 +18,7 @@ Design decisions live in docs/adr/ and CONTEXT.md; the issue trail is under
  - The core's Spinner auto-disables and nospinner=True is passed anyway: nothing
    is ever written to stdout.
  - Logs go to %LOCALAPPDATA%\\imapbackup-gui\\log\\run-YYYY-MM-DD.log (daily file);
-   UI settings (column widths, window state, accounts and the shared backup root)
+   UI settings (column widths, window state, accounts and the default backup root)
    go to the same app-data directory and are independently removable by the
    uninstaller.
 
@@ -54,6 +55,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
+from uuid import UUID
 
 import imapbackup312 as core
 import imapbackup_tray
@@ -132,7 +134,7 @@ LIST_PLACEHOLDER_TEXT = "开始备份后，这里会列出本次备份的每封�
 APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppDataLocal") / "imapbackup-gui"
 COLUMN_CONFIG_PATH = APP_DATA_DIR / "treeview-columns.json"
 MAIL_COLUMNS = ("from", "subject", "when", "folder", "size")
-UI_SETTINGS_VERSION = 2
+UI_SETTINGS_VERSION = 3
 DEFAULT_WINDOW_WIDTH = 960
 DEFAULT_WINDOW_HEIGHT = 736
 MIN_WINDOW_WIDTH = 800
@@ -244,7 +246,47 @@ ACCOUNT_LIST_TITLE = "账户"          # 备份页左侧列表的带标题边框
 ACCOUNT_NAME_FALLBACK = "未命名账户"
 DEFAULT_ACCOUNT_SSL = True
 DEFAULT_ACCOUNT_PORT = "993"
-DEFAULT_BACKUP_ROOT = str(Path.home() / "邮箱备份")
+
+
+def default_backup_root() -> str:
+    """解析当前 Windows 用户实际下载文件夹下的默认备份位置。
+
+    Returns:
+        Windows 已知文件夹「下载」下的「邮件备份」；解析失败时回退到主目录的 Downloads。
+    """
+    fallback = Path.home() / "Downloads" / "邮件备份"
+    if sys.platform != "win32":
+        return str(fallback)
+    try:
+        class KnownFolderId(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                        ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+        folder_id = KnownFolderId.from_buffer_copy(bytearray(
+            UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le))
+        path = ctypes.c_wchar_p()
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        get_folder = shell32.SHGetKnownFolderPath
+        free = ole32.CoTaskMemFree
+        get_folder.argtypes = [ctypes.POINTER(KnownFolderId), ctypes.c_uint32,
+                               ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+        get_folder.restype = ctypes.c_long
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        result = get_folder(ctypes.byref(folder_id), 0, None, ctypes.byref(path))
+        if result != 0 or not path.value:
+            return str(fallback)
+        try:
+            return str(Path(path.value) / "邮件备份")
+        finally:
+            free(path)
+    except (OSError, AttributeError, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).debug("默认备份位置解析失败：%s", exc)
+        return str(fallback)
+
+
+DEFAULT_BACKUP_ROOT = default_backup_root()
 CARD_EMPTY_TEXT = "—"               # 未选中账户时只读信息卡的占位
 # 密码框的固定掩码：8 颗星，不回显内容也不透露真实位数；同时充当「未改动」哨兵——
 # 原样保存 = 不修改已存密文，清空 = 删除已存密码，其余内容按新密码加密（见 _on_account_save）。
@@ -263,9 +305,10 @@ QUEUED_STATUS_TEXT = "排队中…"
 CONNECTING_STATUS_TEXT = "正在连接…"
 ACCOUNTS_HINT_TEXT = ("在这里维护每个账户的连接信息；密码经系统加密后只保存在本机。\n"
                       "账户名称只用于界面区分，备份目录始终按邮箱地址命名。")
-BACKUP_ROOT_HINT_TEXT = ("所有账户共用这一个备份位置；每个账户的备份分别保存在该位置下、"
-                         "以邮箱地址命名的目录里。")
-BACKUP_ROOT_SETTINGS_HINT = "（在设置页「备份」中修改）"
+BACKUP_ROOT_HINT_TEXT = ("默认位置只用于预填新账户；修改它不会改变已有账户。"
+                         "每个账户可在「账户」里设置自己的当前备份位置。")
+BACKUP_ROOT_SETTINGS_HINT = "（在设置页「账户」中修改）"
+ACCOUNT_BACKUP_ROOT_LABEL = "当前备份位置："
 
 # 备份预检弹窗：点「开始备份/备份所选」后先串行检测各账户连接，全过才并发同步（ADR 0011）。
 # 关闭弹窗 = 终止本次备份；密码错误弹密码补录窗（重试 / 跳过该账户）。
@@ -568,11 +611,11 @@ def decide_close(preference: str, *, hidden: bool) -> str:
     return "ask"
 
 
-def new_account() -> dict:
+def new_account(default_root: str = DEFAULT_BACKUP_ROOT) -> dict:
     """新建一个账户记录：除稳定 id 外都是默认值（还没有地址、服务器与密码）。"""
     return {"id": uuid.uuid4().hex, "name": "", "user": "", "server": "",
             "ssl": DEFAULT_ACCOUNT_SSL, "port": DEFAULT_ACCOUNT_PORT,
-            "folders": [], "mbox": False, "eml": True}
+            "backup_root": default_root, "folders": [], "mbox": False, "eml": True}
 
 
 def parse_account(raw: object) -> dict | None:
@@ -593,6 +636,7 @@ def parse_account(raw: object) -> dict | None:
     account_id = raw.get("id")
     if not isinstance(account_id, str) or not account_id:
         return None
+    backup_root = raw.get("backup_root")
     account = {"id": account_id,
                "name": raw.get("name") if isinstance(raw.get("name"), str) else "",
                "user": raw.get("user") if isinstance(raw.get("user"), str) else "",
@@ -601,6 +645,7 @@ def parse_account(raw: object) -> dict | None:
                "ssl": raw.get("ssl") if isinstance(raw.get("ssl"), bool) else DEFAULT_ACCOUNT_SSL,
                "mbox": raw.get("mbox") if isinstance(raw.get("mbox"), bool) else False,
                "eml": raw.get("eml") if isinstance(raw.get("eml"), bool) else True,
+               "backup_root": backup_root.strip() if isinstance(backup_root, str) else "",
                "folders": []}
     cipher = raw.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
@@ -621,7 +666,9 @@ def account_record(account: dict) -> dict:
               "port": str(account.get("port", DEFAULT_ACCOUNT_PORT)),
               "folders": [name for name in account.get("folders", []) if isinstance(name, str) and name],
               "mbox": bool(account.get("mbox", False)),
-              "eml": bool(account.get("eml", True))}
+              "eml": bool(account.get("eml", True)),
+              "backup_root": account.get("backup_root", "")
+              if isinstance(account.get("backup_root"), str) else ""}
     cipher = account.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
         record["password_dpapi"] = cipher
@@ -1157,7 +1204,7 @@ def _dpapi_decrypt(cipher: str) -> str | None:
 class BackupApp:
     """Single-window layout: the backup page is an account list plus the selected account's
     detail (read-only card, folder tree, Notebook 邮件列表/运行日志, status bar); the settings
-    page holds the accounts and the shared backup root."""
+    page holds the accounts, their current backup roots and the default backup root."""
 
     def __init__(self) -> None:
         self.root = tk.Tk()
@@ -1183,7 +1230,8 @@ class BackupApp:
         self._selected_account_id: str | None = selected if selected in {a["id"] for a in self.accounts} \
             else (self.accounts[0]["id"] if self.accounts else None)
         self._ui_settings["selected_account"] = self._selected_account_id
-        self.backup_root_var = tk.StringVar(value=self._ui_settings.get("backup_root") or DEFAULT_BACKUP_ROOT)
+        self.backup_root_var = tk.StringVar(
+            value=self._ui_settings.get("default_backup_root") or DEFAULT_BACKUP_ROOT)
         self._states: dict[str, dict] = {}      # 每账户独立状态（连接、文件夹树、邮件行、计数、进度）
         self._editing_account_id: str | None = None
         # 每账户独立的协作停止信号（ADR 0012）：停一个账户不影响其余；账户启动时建、终态后留着
@@ -1671,7 +1719,7 @@ class BackupApp:
         inner.columnconfigure(1, weight=0)   # 值列不拉伸：同「账户信息」封顶口径
         self._card_inners.append(inner)
 
-        root_caption = tk.Label(inner, text="备份保存位置：")
+        root_caption = tk.Label(inner, text=ACCOUNT_BACKUP_ROOT_LABEL)
         root_caption.grid(row=0, column=0, sticky="e", pady=3)
         self._card_caption_labels.append(root_caption)
         root_var = tk.StringVar(value=CARD_EMPTY_TEXT)
@@ -1685,7 +1733,6 @@ class BackupApp:
         self._card_fits.append({"key": "root", "var": root_var, "label": self.card_root_label,
                                 "caption": root_caption, "tails": [hint_label], "group": group})
         self._bind_tip(self.card_root_label, root_var, lambda: self._card_full.get("root", ""))
-        self.backup_root_var.trace_add("write", lambda *_a: self._render_backup_root())
         group.bind("<Configure>", lambda _e: self._fit_card_values())
 
         fmt_row = tk.Frame(inner)
@@ -1898,7 +1945,7 @@ class BackupApp:
         self._make_sash(outer, "settings", gap=8)
 
     def _build_accounts_settings(self, parent: tk.Frame, title: str) -> None:
-        """「账户」分类：左账户列表 + 新增/删除，右连接设置编辑表单 + 保存。
+        """「账户」分类：左账户列表 + 新增/删除，右连接与当前备份位置编辑表单 + 保存。
 
         Note:
             保存是显式动作（含校验与落盘）：表单里可能只填了一半，逐键生效会把半成品写进设置。
@@ -1963,6 +2010,7 @@ class BackupApp:
         self._acct_ssl_var = tk.BooleanVar(value=DEFAULT_ACCOUNT_SSL)
         self._acct_port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         self._acct_password_var = tk.StringVar()
+        self._acct_backup_root_var = tk.StringVar()
         # 行序与收件服务器那排照 foxmail 的连接设置：类型置顶，SSL 与端口并进服务器行
         tk.Label(form, text="邮箱类型：").grid(row=0, column=0, sticky="e", padx=(0, 4), pady=3)
         tk.Label(form, text=MAIL_TYPE_TEXT, anchor="w").grid(row=0, column=1, columnspan=4, sticky="w", pady=3)
@@ -1986,10 +2034,15 @@ class BackupApp:
         tk.Label(form, text="密码：").grid(row=4, column=0, sticky="e", padx=(0, 4), pady=3)
         self._acct_password_entry = tk.Entry(form, textvariable=self._acct_password_var, show="*")
         self._acct_password_entry.grid(row=4, column=1, columnspan=4, sticky="we", pady=3)
+        root_row = tk.Frame(form)
+        root_row.grid(row=5, column=1, sticky="we", pady=3)
+        self._acct_backup_root_entry = self._make_backup_root_row(
+            root_row, self._acct_backup_root_var, self._on_use_default_backup_root)
+        form_entries.append(self._acct_backup_root_entry)
         # 保存反馈（Q5/Q9）：状态文案与保存按钮同排、贴在按钮旁 8px，约 3 秒自动消失
         # 按钮自然宽（Q8）：与弹窗按钮、messagebox 同口径，不设 width=10
         save_row = tk.Frame(form)
-        save_row.grid(row=5, column=1, sticky="w", pady=(6, 0))
+        save_row.grid(row=6, column=1, sticky="w", pady=(6, 0))
         ttk.Button(save_row, text="保存", command=self._on_account_save).pack(side="left")
         self._account_save_status = tk.Label(save_row, text="")
         self._account_save_status.pack(side="left", padx=(8, 0))
@@ -2011,12 +2064,34 @@ class BackupApp:
         entry.grid(row=row, column=1, sticky="we", pady=3)
         return entry
 
+    def _make_backup_root_row(self, row: tk.Frame, var: tk.StringVar,
+                              use_default: Callable) -> tk.Entry:
+        """路径输入 + 浏览 + 使用默认位置；编辑表单与新增弹窗共用同一组动作。"""
+        tk.Label(row, text=ACCOUNT_BACKUP_ROOT_LABEL).pack(side="left")
+        entry = tk.Entry(row, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row, text="浏览…", width=-1,
+                   command=lambda: self._choose_backup_root(var)).pack(side="left")
+        ttk.Button(row, text="使用默认位置", width=-1,
+                   command=use_default).pack(side="left", padx=(BTN_GAP, 0))
+        entry.bind("<Button-3>", self._on_entry_context)
+        return entry
+
+    def _choose_backup_root(self, var: tk.StringVar) -> None:
+        initial = var.get().strip() or self.backup_root_var.get().strip() or str(Path.home())
+        chosen = filedialog.askdirectory(parent=self.root, title="选择备份保存位置", initialdir=initial)
+        if chosen:
+            var.set(Path(chosen).as_posix())
+
+    def _on_use_default_backup_root(self) -> None:
+        self._acct_backup_root_var.set(self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
+
     def _fit_account_form_block(self, event) -> None:
         """把账户表单块宽度钉在 min(宿主宽, ACCOUNT_FORM_MAX_WIDTH)：块内拉伸、块外留白。"""
         self._account_form_block.place_configure(width=min(int(event.width), ACCOUNT_FORM_MAX_WIDTH))
 
     def _build_backup_settings(self, parent: tk.Frame, title: str) -> None:
-        """「备份」分类：全局唯一的备份保存位置（所有账户共用，见 ADR 0010）。"""
+        """「备份」分类：只维护新账户预填用的默认备份位置（ADR 0019）。"""
         body = tk.Frame(parent)
         body.pack(fill="both", expand=True, padx=8, pady=8)
         tk.Label(body, text=title, anchor="w",
@@ -2030,11 +2105,11 @@ class BackupApp:
         row.place(x=0, y=0)
         self._backup_root_row = row
         row_host.bind("<Configure>", self._fit_backup_root_row)
-        tk.Label(row, text="备份保存位置：").pack(side="left")
+        tk.Label(row, text="默认备份位置：").pack(side="left")
         self.backup_root_entry = tk.Entry(row, textvariable=self.backup_root_var)
         self.backup_root_entry.pack(side="left", fill="x", expand=True, padx=4)
-        # width=-1 贴内容（「浏览…」三字带省略号，正 width=4 固定槽实测裁掉尾字）
-        ttk.Button(row, text="浏览…", width=-1, command=self._on_browse_backup_root).pack(side="left")
+        ttk.Button(row, text="浏览…", width=-1,
+                   command=lambda: self._choose_backup_root(self.backup_root_var)).pack(side="left")
         self.backup_root_entry.bind("<Button-3>", self._on_entry_context)
         tk.Label(body, text=BACKUP_ROOT_HINT_TEXT, justify="left", anchor="w", foreground=EMPTY_HINT_FG,
                  wraplength=TIP_WRAP).pack(fill="x", pady=(8, 0))
@@ -3135,26 +3210,24 @@ class BackupApp:
         """只读信息卡：账户缺失时全部显示占位符；密码不在卡片上（只在设置页账户表单维护）。"""
         if account is None:
             values = {"user": CARD_EMPTY_TEXT, "server": CARD_EMPTY_TEXT, "ssl": False,
-                      "port": CARD_EMPTY_TEXT}
+                      "port": CARD_EMPTY_TEXT, "root": CARD_EMPTY_TEXT}
         else:
             values = {"user": account.get("user") or CARD_EMPTY_TEXT,
                       "server": account.get("server") or CARD_EMPTY_TEXT,
                       "ssl": bool(account.get("ssl", DEFAULT_ACCOUNT_SSL)),
-                      "port": str(account.get("port") or CARD_EMPTY_TEXT)}
+                      "port": str(account.get("port") or CARD_EMPTY_TEXT),
+                      "root": account.get("backup_root") or CARD_EMPTY_TEXT}
         self._set_card_value("user", values["user"])
         self._set_card_value("server", values["server"])
         self._style_ssl_chip(self._card_labels["ssl"], values["ssl"])
         self._card_labels["port"].configure(text=values["port"])
-        self._render_backup_root()
+        self._set_card_value("root", values["root"])
+        self._fit_card_values()
 
     def _set_card_value(self, key: str, text: str) -> None:
         """写入卡片某值的全文，再按当前卡宽截断（悬停看全文，见 _fit_card_values）。"""
         self._card_full[key] = text
         self._card_vars[key].set(text)
-
-    def _render_backup_root(self) -> None:
-        self._set_card_value("root", self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
-        self._fit_card_values()
 
     def _render_messages(self, state: dict | None) -> None:
         """把账户的邮件行重画进邮件列表（切换账户时的一次性重绘）。"""
@@ -3237,6 +3310,7 @@ class BackupApp:
         self._style_ssl_chip(self._acct_ssl_chip, self._acct_ssl_var.get())
         self._acct_port_var.set(str(account.get("port", DEFAULT_ACCOUNT_PORT)))
         self._acct_password_var.set(PASSWORD_MASK_TEXT if account.get("password_dpapi") else "")
+        self._acct_backup_root_var.set(account.get("backup_root", ""))
 
     def _clear_account_form(self) -> None:
         self._acct_name_var.set("")
@@ -3246,6 +3320,7 @@ class BackupApp:
         self._style_ssl_chip(self._acct_ssl_chip, self._acct_ssl_var.get())
         self._acct_port_var.set(DEFAULT_ACCOUNT_PORT)
         self._acct_password_var.set("")
+        self._acct_backup_root_var.set("")
 
     def _on_acct_password_key(self, event) -> None:
         """掩码保护（键盘）：会改文本的按键先清掉掩码，再让按键落进空框。
@@ -3296,6 +3371,7 @@ class BackupApp:
         ssl_var = tk.BooleanVar(value=DEFAULT_ACCOUNT_SSL)
         port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         password_var = tk.StringVar()
+        backup_root_var = tk.StringVar(value=self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
         body = tk.Frame(dialog)
         body.pack(fill="both", expand=True, padx=14, pady=12)
         form = tk.Frame(body)
@@ -3326,6 +3402,11 @@ class BackupApp:
         password_entry = tk.Entry(form, textvariable=password_var, show="*")
         password_entry.grid(row=4, column=1, columnspan=4, sticky="we", pady=3)
         entries.append(password_entry)
+        root_row = tk.Frame(form)
+        root_row.grid(row=5, column=1, sticky="we", pady=3)
+        entries.append(self._make_backup_root_row(
+            root_row, backup_root_var, lambda: backup_root_var.set(
+                self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)))
 
         # 按钮排（messagebox 口径）：整排居中（用户选定），状态文案贴保存按钮左侧 8px（Q13），
         # [保存/取消] 等宽（_make_equal_button_row）；与文案同排时包一层内容宽 group 整体居中
@@ -3354,7 +3435,8 @@ class BackupApp:
                                  foreground=STATUS_ERR_FG)
                 return
             fields = {"name": name_var.get().strip(), "user": user, "server": server,
-                      "ssl": bool(ssl_var.get()), "port": str(port)}
+                      "ssl": bool(ssl_var.get()), "port": str(port),
+                      "backup_root": backup_root_var.get().strip()}
             password = password_var.get()
             cipher = _dpapi_encrypt(password) if password and sys.platform == "win32" else None
             if password and cipher is None:
@@ -3507,6 +3589,7 @@ class BackupApp:
         account["server"] = server
         account["ssl"] = bool(self._acct_ssl_var.get())
         account["port"] = str(port)
+        account["backup_root"] = self._acct_backup_root_var.get().strip()
         self._refresh_account_list()
         self._refresh_edit_list(account["id"])
         if account["id"] == self._selected_account_id:
@@ -3517,12 +3600,6 @@ class BackupApp:
         self.log.info("保存账户 %s（%s）", account_display(account), user)
 
     # --------------------------------------------------------- misc handlers
-
-    def _on_browse_backup_root(self) -> None:
-        initial = self.backup_root_var.get().strip() or str(Path.home())
-        chosen = filedialog.askdirectory(parent=self.root, title="选择备份保存位置", initialdir=initial)
-        if chosen:
-            self.backup_root_var.set(Path(chosen).as_posix())
 
     def _on_format_change(self) -> None:
         """格式复选框变更：写进当前账户（每账户独立），再重算开始按钮。"""
@@ -3703,7 +3780,7 @@ class BackupApp:
         self._log_menu.add_command(label=MENU_COPY_ALL_LABEL, command=self._log_copy_all)
 
     def _read_ui_settings(self) -> dict:
-        """读界面设置，含 v1 → v2 迁移与逐节容错（ADR 0008/0010）。
+        """读界面设置，含 v1 → v2 → v3 迁移与逐节容错（ADR 0008/0010/0019）。
 
         Returns:
             统一形状的设置字典（version 恒为当前版本）；文件缺失、整体损坏时回退默认值。
@@ -3719,22 +3796,26 @@ class BackupApp:
             if (isinstance(raw, dict) and set(raw) == set(MAIL_COLUMNS)
                     and all(isinstance(raw[name], int) and not isinstance(raw[name], bool)
                             for name in MAIL_COLUMNS)):
-                return {"version": UI_SETTINGS_VERSION, "columns": raw}
+                return self._parse_settings_v3({"version": 2, "columns": raw})
             if not isinstance(raw, dict):
                 raise ValueError("unsupported UI settings format")
             version = raw.get("version")
             if version == 1:
-                self.log.info("界面设置为 v1 格式，迁移到 v%d", UI_SETTINGS_VERSION)
+                self.log.info("界面设置为 v1 格式，迁移到 v2")
                 raw = self._migrate_v1_settings(raw)
+                version = 2
+            if version == 2:
+                self.log.info("界面设置为 v2 格式，迁移到 v%d", UI_SETTINGS_VERSION)
+                raw = self._migrate_v2_settings(raw)
                 version = UI_SETTINGS_VERSION
             if version != UI_SETTINGS_VERSION:
                 raise ValueError("unsupported UI settings format")
-            return self._parse_settings_v2(raw)
+            return self._parse_settings_v3(raw)
         except FileNotFoundError:
-            return {"version": UI_SETTINGS_VERSION}
+            return self._parse_settings_v3({})
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.log.warning("忽略无效的界面设置 %s: %s", COLUMN_CONFIG_PATH, exc)
-            return {"version": UI_SETTINGS_VERSION}
+            return self._parse_settings_v3({})
 
     def _migrate_v1_settings(self, raw: dict) -> dict:
         """v1 → v2：旧 config 节（单账号）变成 accounts 单元素列表，outdir 变成 backup_root。
@@ -3744,7 +3825,7 @@ class BackupApp:
             只保留其余节——与「坏节丢弃」同一口径。
         """
         migrated = dict(raw)
-        migrated["version"] = UI_SETTINGS_VERSION
+        migrated["version"] = 2
         config = raw.get("config")
         accounts: list[dict] = []
         backup_root = None
@@ -3772,8 +3853,26 @@ class BackupApp:
         migrated.pop("config", None)
         return migrated
 
-    def _parse_settings_v2(self, raw: dict) -> dict:
-        """逐节校验 v2 设置：坏节丢弃、坏字段回落，不让一处坏数据拖垮整份设置。"""
+    def _migrate_v2_settings(self, raw: dict) -> dict:
+        """v2 → v3：旧全局路径复制给每个账户；只改设置，不触碰邮件文件。"""
+        migrated = dict(raw)
+        migrated["version"] = UI_SETTINGS_VERSION
+        legacy_root = raw.get("backup_root")
+        root = (legacy_root.strip() if isinstance(legacy_root, str) else "") or str(Path.home() / "邮箱备份")
+        accounts = raw.get("accounts")
+        if isinstance(accounts, list):
+            migrated_accounts = []
+            for item in accounts:
+                account = dict(item) if isinstance(item, dict) else item
+                if isinstance(account, dict):
+                    account["backup_root"] = root
+                migrated_accounts.append(account)
+            migrated["accounts"] = migrated_accounts
+        migrated.pop("backup_root", None)
+        return migrated
+
+    def _parse_settings_v3(self, raw: dict) -> dict:
+        """逐节校验 v3 设置：坏字段独立降级，账户路径损坏时留空并警告。"""
         columns = raw.get("columns")
         if columns is not None and not isinstance(columns, dict):
             raise ValueError("invalid columns section")
@@ -3791,17 +3890,22 @@ class BackupApp:
                     if account is None:
                         self.log.warning("跳过无效的账户记录 %s", COLUMN_CONFIG_PATH)
                     else:
+                        if not account["backup_root"]:
+                            self.log.warning("账户 %s 的当前备份位置缺失或损坏", account["id"])
                         accounts.append(account)
-        backup_root = raw.get("backup_root")
-        if backup_root is not None and not (isinstance(backup_root, str) and backup_root.strip()):
-            self.log.warning("忽略无效的备份保存位置 %s", COLUMN_CONFIG_PATH)
-            backup_root = None
+        default_root = raw.get("default_backup_root")
+        if not (isinstance(default_root, str) and default_root.strip()):
+            if default_root is not None:
+                self.log.warning("忽略无效的默认备份位置 %s", COLUMN_CONFIG_PATH)
+            default_root = DEFAULT_BACKUP_ROOT
+        else:
+            default_root = default_root.strip()
         selected = raw.get("selected_account")
         if selected not in {account["id"] for account in accounts}:
             selected = accounts[0]["id"] if accounts else None
         return {"version": UI_SETTINGS_VERSION, "columns": columns, "window": raw.get("window"),
                 CLOSE_ACTION_KEY: parse_close_action(action), "accounts": accounts,
-                "backup_root": backup_root, "selected_account": selected,
+                "default_backup_root": default_root, "selected_account": selected,
                 BACKUP_SIDEBAR_WIDTH_KEY: parse_sidebar_width(raw.get(BACKUP_SIDEBAR_WIDTH_KEY)),
                 SETTINGS_SIDEBAR_WIDTH_KEY: parse_sidebar_width(raw.get(SETTINGS_SIDEBAR_WIDTH_KEY)),
                 ACCOUNT_LIST_WIDTH_KEY: parse_sidebar_width(raw.get(ACCOUNT_LIST_WIDTH_KEY))}
@@ -3892,7 +3996,8 @@ class BackupApp:
         # 关闭行为偏好只由设置页/关闭对话框改内存，落盘统一走这里（ADR 0008 的单一写入路径）
         self._ui_settings[CLOSE_ACTION_KEY] = self._close_action()
         self._ui_settings["accounts"] = [account_record(account) for account in self.accounts]
-        self._ui_settings["backup_root"] = self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT
+        self._ui_settings["default_backup_root"] = self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT
+        self._ui_settings.pop("backup_root", None)
         self._ui_settings["selected_account"] = self._selected_account_id
         self._ui_settings[BACKUP_SIDEBAR_WIDTH_KEY] = self._backup_sidebar_width
         self._ui_settings[SETTINGS_SIDEBAR_WIDTH_KEY] = self._settings_sidebar_width
@@ -4298,7 +4403,8 @@ class BackupApp:
             return
         if self._account_credentials(account) is None:
             return
-        if not self._backup_root_ready():
+        if not account.get("backup_root"):
+            messagebox.showwarning("信息不完整", "请先在设置页的「账户」里选择当前备份位置。", parent=self.root)
             return
         if not any(r["var"].get() for r in self.folder_rows):
             return
@@ -4322,8 +4428,6 @@ class BackupApp:
         if not self.accounts:
             messagebox.showwarning("信息不完整", "还没有账户，请先在设置页的「账户」里新增。", parent=self.root)
             return
-        if not self._backup_root_ready():
-            return
         chosen = [account for account in self.accounts if account["id"] in self._checked_accounts]
         if not chosen:
             messagebox.showwarning("未勾选账户", "请先在左侧勾选要备份的账户。", parent=self.root)
@@ -4334,7 +4438,7 @@ class BackupApp:
         for account in chosen:
             if self._is_account_active(account["id"]):
                 continue   # 已在备份：不受影响、不重入
-            if self._account_credentials(account, warn=False) is None:
+            if self._account_credentials(account, warn=False) is None or not account.get("backup_root"):
                 skipped.append(account_display(account))
             elif self._in_done_cooldown(account):
                 cooling.append(account_display(account))
@@ -4342,7 +4446,7 @@ class BackupApp:
                 ready.append(account)
         if skipped:
             messagebox.showwarning("部分账户将跳过",
-                                   "以下账户信息不完整（缺邮箱地址、收件服务器或密码），本次不备份：\n"
+                                   "以下账户信息不完整（缺邮箱地址、收件服务器、密码或当前备份位置），本次不备份：\n"
                                    + "\n".join(skipped), parent=self.root)
         if not ready:
             if cooling and not skipped:
@@ -4620,28 +4724,33 @@ class BackupApp:
         win.wait_window()
         return result["value"]
 
-    def _backup_root_ready(self) -> bool:
-        if self.backup_root_var.get().strip():
-            return True
-        messagebox.showwarning("信息不完整", "请先在设置页的「备份」里选择备份保存位置。", parent=self.root)
-        return False
-
     def _launch_accounts(self, account_ids: list[str]) -> None:
         """预检通过后启动这些账户的备份（账户各自独立，可在已有活动账户时追加，ADR 0012）。
 
-        每账户复位自己的重跑基线、建独立停止信号并各起一条下载线程；活动集合从空变非空时
-        开一个新周期（汇总记账），随后追加的账户并入当前周期。
+        每账户复位自己的重跑基线、建独立停止信号并各起一条下载线程；路径取此刻的账户
+        快照，之后修改设置只影响下一轮。活动集合从空变非空时开一个新周期（汇总记账），
+        随后追加的账户并入当前周期。
         """
         account_ids = [aid for aid in account_ids if not self._is_account_active(aid)]
         if not account_ids:
             return
-        outdir = self.backup_root_var.get().strip()
         snapshots = self._account_snapshots(account_ids)
+        launchable: list[dict] = []
+        for snapshot in snapshots:
+            if snapshot.get("backup_root"):
+                launchable.append(snapshot)
+            else:
+                self.log.warning("账户 %s 缺少当前备份位置，未启动", snapshot["id"])
+                self.events.put(("account_failed", snapshot["id"], "未设置当前备份位置"))
+        snapshots = launchable
+        if not snapshots:
+            return
+        account_ids = [snapshot["id"] for snapshot in snapshots]
         if not self._has_active_accounts():
             self._cycle = {"t0": time.monotonic(), "backed": 0, "skipped": 0,
                            "fetch_failed": 0, "folder_failures": 0,
                            "failures": [], "stopped": False, "ids": set()}
-            self.log.info("开始备份运行：输出 %s", outdir)
+            self.log.info("开始备份运行：输出 %s", ", ".join(dict.fromkeys(s["backup_root"] for s in snapshots)))
             self._diag.end_run()    # 新一轮：丢弃上一轮的残留，换新 run ID
             self._diag.rotate()     # 每次运行开始时清一次过期诊断文件
         for account_id in account_ids:
@@ -4672,7 +4781,8 @@ class BackupApp:
             self._stop_events[account_id] = stop_event
             self.events.put(("account_begin", account_id))
             thread = threading.Thread(target=self._backup_account_thread,
-                                      args=(snapshot, outdir, self.events, log, stop_event), daemon=True)
+                                      args=(snapshot, snapshot["backup_root"], self.events, log, stop_event),
+                                      daemon=True)
             thread.start()
         self._on_active_set_changed()
 
@@ -4759,6 +4869,7 @@ class BackupApp:
              "port": int(str(account.get("port", DEFAULT_ACCOUNT_PORT)).strip()),
              "mbox": bool(account.get("mbox", False)), "eml": bool(account.get("eml", True))}
         root_dir = Path(outdir)
+        root_dir.mkdir(parents=True, exist_ok=True)  # 不可访问/不可写的当前位置在此失败，不回退默认位置
         basedir = root_dir if v["mbox"] else None
         eml_root = root_dir if v["eml"] else None
         cfg = self._core_config(v, basedir, eml_root)
