@@ -31,6 +31,7 @@ __contributors__ = ("jwagnerhki, Bob Ippolito, Michael Leonhard, Giuseppe Scriva
 import argparse
 import base64
 import contextlib
+import ctypes
 import email.utils
 import getpass
 import hashlib
@@ -46,16 +47,18 @@ import sqlite3
 import ssl
 import stat
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from functools import cache
 from pathlib import Path
-from typing import IO, NoReturn
+from typing import NoReturn
 
 # Daily run log shared with the Tkinter GUI: both entry points append to one
 # file per day under the app data directory, which the uninstaller deletes whole.
@@ -166,6 +169,9 @@ class DownloadProgress:
     fetch_failed_malformed: int = 0
     fetch_failed_timeout: int = 0
     done_bytes: int = 0
+    # Actual bytes in completed outputs, independent of the download size above.
+    mbox_bytes_written: int = 0
+    eml_bytes_written: int = 0
     inflight: InflightFetch | None = None
     max_fetch_ms: float | None = None
     stopped: bool = False
@@ -640,10 +646,344 @@ class _MessageOutput:
     eml_relpath: str | None
 
 
+_MBOX_STATE_DIR = ".imapbackup-mbox"
+_MBOX_TAG_LEN = 16
+
+
+def _is_link(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _mbox_pending_path(root: Path, path: Path) -> Path:
+    # Account directories never start with a dot. Even extensionless Thunderbird
+    # mailbox names cannot collide with a marker in this separate namespace.
+    relative = os.path.normcase(os.path.relpath(path, root))
+    segments = Path(relative).parts
+    if not segments or segments[0] in ("..", _MBOX_STATE_DIR):
+        raise OSError(f"Invalid mbox path for backup location {root}: {path}")
+    state_dir = root / _MBOX_STATE_DIR
+    with contextlib.suppress(FileNotFoundError):
+        st = state_dir.lstat()
+        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Mbox recovery directory is not a plain directory: {state_dir}")
+    name_hash = hashlib.sha256(os.fsencode(relative)).hexdigest()[:32]
+    return state_dir / f"{name_hash}.mbox-pending"
+
+
+def _check_mbox_repair_flag(path: Path, pending: Path) -> None:
+    """Refuse to trust or append to an mbox with a known unresolved write error."""
+    flag = pending.with_suffix(".mbox-repair")
+    try:
+        flag.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError(f"Mbox {path} needs repair. Keep the recovery files in {flag.parent} and inspect the mbox before retrying.")
+
+
+def _check_mbox_ready(path: Path, pending: Path) -> None:
+    """Refuse to scan or append without first resolving an interrupted write."""
+    _check_mbox_repair_flag(path, pending)
+    try:
+        pending.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError(f"Mbox {path} has a pending append ({pending}); recovery requires the current backup location.")
+
+
+def _mark_mbox_needs_repair(pending: Path, path: Path, reason: str, log: logging.Logger) -> BackupWriteError:
+    """Report an uncertain mbox tail and try to block subsequent use of the file."""
+    flag = pending.with_suffix(".mbox-repair")
+    message = f"Critical write error: mbox {path} may contain an incomplete message ({reason}). Inspect it before retrying."
+    try:
+        flag.touch(exist_ok=False)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        message += f" Could not save repair flag {flag}: {exc}."
+    log.critical("%s", message)
+    return BackupWriteError(message)
+
+
+def _check_unlinked_mbox(root: Path, path: Path) -> None:
+    for parent in path.parents:
+        if parent == root:
+            break
+        if _is_link(parent.lstat()):
+            raise OSError(f"Mbox directory is a link or junction: {parent}")
+    with contextlib.suppress(FileNotFoundError):
+        st = path.lstat()
+        if _is_link(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(f"Mbox is not a plain file with a single link: {path}")
+
+
+@dataclass(frozen=True)
+class _MboxAppendRecord:
+    start: int
+    end: int
+    device: int
+    inode: int
+    tag: bytes
+    envelope_prefix: bytes
+    digest: bytes
+
+    def encode(self) -> bytes:
+        return (f"{self.start} {self.end} {self.device} {self.inode} "
+                f"{self.tag.hex()} {self.envelope_prefix.hex()} {self.digest.hex()}\n").encode("ascii")
+
+    @classmethod
+    def read(cls, path: Path) -> _MboxAppendRecord:
+        st = path.lstat()
+        if _is_link(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError("the recovery record is not a plain file with a single link")
+        with path.open("rb") as record:
+            encoded = record.read(256)
+        match = re.fullmatch(rb"(\d+) (\d+) (\d+) (\d+) (00[0-9a-f]{30}) ([0-9a-f]{32}) ([0-9a-f]{64})\n", encoded)
+        if match is None or st.st_size != len(encoded):
+            raise OSError("invalid append record")
+        start, end, dev, ino = map(int, match.groups()[:4])
+        tag, prefix, digest = (bytes.fromhex(value.decode("ascii")) for value in match.groups()[4:])
+        if end - start < _MBOX_TAG_LEN or not prefix.startswith(b"From nobody "):
+            raise OSError("invalid append record")
+        return cls(start, end, dev, ino, tag, prefix, digest)
+
+
+def _recover_mbox_append(root: Path, path: Path, log: logging.Logger) -> None:
+    """Resolve a pending append in the current backup location before dedupe.
+
+    Args:
+        root: The current backup location that owns both files.
+        path: Mbox file inside root.
+        log: Logger for recovery diagnostics.
+
+    Raises:
+        OSError: The record cannot be resolved safely or the file needs manual repair.
+    """
+    pending = _mbox_pending_path(root, path)
+    _check_mbox_repair_flag(path, pending)
+    try:
+        pending.lstat()
+    except FileNotFoundError:
+        return
+    try:
+        record = _MboxAppendRecord.read(pending)
+        _check_unlinked_mbox(root, path)
+        with path.open("r+b", buffering=0) as mbox:
+            st = os.fstat(mbox.fileno())
+            if not record.inode or (st.st_dev, st.st_ino) != (record.device, record.inode):
+                raise OSError("mbox file identity does not match")
+            if not record.start <= st.st_size <= record.end:
+                raise OSError("mbox size does not match the recorded append")
+            mbox.seek(record.start)
+            prefix_size = min(_MBOX_TAG_LEN, st.st_size - record.start)
+            prefix = mbox.read(prefix_size)
+            if len(prefix) != prefix_size:
+                raise OSError("could not read the expected mbox prefix")
+            if st.st_size == record.end:
+                # The process can also exit partway through publishing the separator.
+                if not any(prefix == record.envelope_prefix[:i] + record.tag[i:] for i in range(_MBOX_TAG_LEN + 1)):
+                    raise OSError("the appended bytes do not match the record")
+                if hashlib.file_digest(mbox, lambda: hashlib.sha256(record.envelope_prefix)).digest() != record.digest:
+                    raise OSError("the appended bytes do not match the record")
+                if prefix != record.envelope_prefix:
+                    mbox.seek(record.start)
+                    if mbox.write(record.envelope_prefix) != _MBOX_TAG_LEN:
+                        raise OSError("short write while finishing the mbox separator")
+                    mbox.flush()
+            elif st.st_size > record.start:
+                if not record.tag.startswith(prefix):
+                    raise OSError("the partial tail does not match the recorded append")
+                mbox.truncate(record.start)
+                log.warning("Removed incomplete mbox append from %s at byte %d", path, record.start)
+        pending.unlink()
+    except OSError as exc:
+        raise OSError(f"Could not recover mbox {path} ({pending}): {exc}. Inspect both files before retrying.") from exc
+
+
+def _append_mbox(root: Path, path: Path, envelope: bytes, body: bytes, progress: DownloadProgress, log: logging.Logger) -> None:
+    """Append and confirm one message without rewriting the mail body.
+
+    Args:
+        root: The current backup location that owns the mbox and recovery record.
+        path: Existing output file inside root, checked for links before writing.
+        envelope: The mbox separator (and generated Message-Id when needed).
+        body: Message content prepared for the selected mbox variant.
+        progress: Counters for confirmed output bytes.
+        log: Logger for write and recovery diagnostics.
+
+    Raises:
+        OSError: The record or append failed, or the completed append could not be confirmed.
+        BackupWriteError: The append failed and the tail could not be restored.
+    """
+    pending = _mbox_pending_path(root, path)
+    _check_mbox_ready(path, pending)
+    # A unique in-flight prefix proves a short tail belongs to this append. A stale
+    # record alone is never permission to cut off a different, complete message.
+    tag = b"\x00" + os.urandom(_MBOX_TAG_LEN - 1)
+    payload = b"".join((tag, envelope[_MBOX_TAG_LEN:], body, b"\n\n"))
+    digest = hashlib.sha256(envelope)
+    digest.update(body)
+    digest.update(b"\n\n")
+    mbox = path.open("r+b", buffering=0)
+    rolled_back = complete = False
+    try:
+        st = os.fstat(mbox.fileno())
+        if st.st_nlink != 1:
+            raise OSError(f"Mbox is not a plain file with a single link: {path}")
+        start = st.st_size
+        record = _MboxAppendRecord(start, start + len(payload), st.st_dev, st.st_ino, tag,
+                                   envelope[:_MBOX_TAG_LEN], digest.digest())
+        _publish_file(pending, record.encode(), log, prefix=".imapbackup-mbox-")
+        try:
+            mbox.seek(start)
+            if mbox.write(payload) != len(payload):
+                raise OSError("Short write to mbox")
+            mbox.flush()
+            mbox.seek(start)
+            if mbox.write(record.envelope_prefix) != _MBOX_TAG_LEN:
+                raise OSError("Short write to mbox separator")
+            mbox.flush()
+        except BaseException as exc:
+            try:
+                mbox.truncate(start)
+            except OSError as rollback_exc:
+                reason = f"rollback to byte {start} failed: {rollback_exc}; original write error: {exc}"
+                raise _mark_mbox_needs_repair(pending, path, reason, log) from exc
+            rolled_back = True
+            raise
+        complete = True
+    finally:
+        try:
+            mbox.close()
+        except OSError as exc:
+            error = _mark_mbox_needs_repair(pending, path, f"close failed: {exc}", log)
+            if complete:
+                raise error from exc
+        else:
+            if rolled_back:
+                _remove_temporary(pending, log)
+    progress.mbox_bytes_written += len(payload)
+    pending.unlink()
+
+
+def _remove_temporary(path: Path, log: logging.Logger) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("Could not remove temporary file %s: %s", path, exc)
+
+
+def _publish_file(target: Path, payload: bytes, log: logging.Logger, *, prefix: str) -> None:
+    """Publish in the same directory only after the temporary file closes successfully."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        # The .tmp suffix keeps abandoned files out of scans and fingerprints.
+        with tempfile.NamedTemporaryFile("wb", dir=target.parent, prefix=prefix, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+            if file.write(payload) != len(payload):
+                raise OSError(f"Short write to {target}")
+        temporary.replace(target)
+    except BaseException:
+        if temporary is not None:
+            _remove_temporary(temporary, log)
+        raise
+
+
+@cache
+def _eml_temp_host() -> str | None:
+    """Identify the local PID scope without putting host details in backup filenames."""
+    try:
+        node = uuid.getnode()
+        if node & (1 << 40):  # uuid.getnode() can fall back to a random multicast address.
+            return None
+        return hashlib.sha256(f"{socket.gethostname()}:{node}".encode()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def _process_has_exited(pid: int) -> bool:
+    """Return false when an owning process may still be running."""
+    if not 0 < pid <= 0x7FFFFFFF or pid == os.getpid():
+        return False
+    if sys.platform == "win32":
+        # On Windows os.kill(pid, 0) would terminate the process, not probe it.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0  # WAIT_OBJECT_0: process exited
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _eml_temp_prefix(folder: str) -> str | None:
+    host = _eml_temp_host()
+    if host is None:
+        return None
+    # Different IMAP names can map to the same Windows folder after sanitizing.
+    scope = hashlib.sha256(f"{host}:{folder}".encode()).hexdigest()[:24]
+    return f".imapbackup-eml-{scope}-"
+
+
+def _cleanup_eml_temporaries(folder_dir: Path, folder: str, log: logging.Logger) -> None:
+    """Remove only this host's abandoned eml temporaries in this folder's monthly buckets."""
+    prefix = _eml_temp_prefix(folder)
+    if prefix is None:
+        return
+    # Match only the exact random suffix generated by the supported CPython tempfile.
+    owned = re.compile(rf"{re.escape(prefix)}([1-9][0-9]{{0,9}})-[a-z0-9_]{{8}}\.tmp")
+    folder_dir = folder_dir.absolute()
+    try:
+        if any(_is_link(directory.lstat()) for directory in (folder_dir, *folder_dir.parents)):
+            return
+        for bucket in folder_dir.iterdir():
+            if not re.fullmatch(r"[0-9]{1,4}-(0[1-9]|1[0-2])", bucket.name):
+                continue
+            try:
+                st = bucket.lstat()
+                if not stat.S_ISDIR(st.st_mode) or _is_link(st):
+                    continue
+                for path in bucket.iterdir():
+                    match = owned.fullmatch(path.name)
+                    if match is None:
+                        continue
+                    try:
+                        st = path.lstat()
+                        if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and not _is_link(st)
+                                and _process_has_exited(int(match[1]))):
+                            _remove_temporary(path, log)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        log.warning("Could not check temporary eml %s: %s", path, exc)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning("Could not check temporary eml files in %s: %s", bucket, exc)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("Could not check temporary eml files in %s: %s", folder_dir, exc)
+
+
 def _write_message(raw_bytes: bytes, meta_text: str, msg_id: str, *,
-                   mbox: IO[bytes] | None, eml_dir: Path | None,
+                   basedir: Path | None, eml_dir: Path | None,
                    skip_mbox: Container[str], skip_eml: Container[str],
-                   thunderbird: bool, filename: str) -> _MessageOutput:
+                   thunderbird: bool, filename: str, folder: str,
+                   progress: DownloadProgress, log: logging.Logger) -> _MessageOutput:
     timestamp = message_timestamp(meta_text, raw_bytes)
     head = raw_bytes[:8192]
     from_value = folded_header(head, "From")
@@ -653,15 +993,14 @@ def _write_message(raw_bytes: bytes, meta_text: str, msg_id: str, *,
     wrote_mbox = False
     eml_relpath: str | None = None
     try:
-        if mbox is not None and msg_id not in skip_mbox:
+        if basedir is not None and msg_id not in skip_mbox:
             buf = f"From nobody {time.ctime()}\n"
             if UUID in msg_id:
                 buf += f"Message-Id: {msg_id}\n"
-            mbox.write(buf.encode("utf-8"))
             text_bytes = raw_bytes.strip().replace(b"\r", b"")
             text_bytes = (text_bytes.replace(b"\nFrom ", b"\n From ") if thunderbird
                           else re.sub(br"\n(>*)From ", b"\n>\\1From ", text_bytes))
-            mbox.write(text_bytes + b"\n\n")
+            _append_mbox(basedir, basedir / filename, buf.encode("utf-8"), text_bytes, progress, log)
             size = len(text_bytes)
             wrote = True
             wrote_mbox = True
@@ -671,8 +1010,9 @@ def _write_message(raw_bytes: bytes, meta_text: str, msg_id: str, *,
                 payload = f"Message-Id: {msg_id}\r\n".encode() + payload
             bucket_dir = eml_dir / timestamp.strftime("%Y-%m")
             target = unique_eml_path(build_eml_target(bucket_dir, timestamp, msg_id, decode_mime_words(subject_value)))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(payload)
+            prefix = _eml_temp_prefix(folder) or ".imapbackup-eml-unverified-"
+            _publish_file(target, payload, log, prefix=f"{prefix}{os.getpid()}-")
+            progress.eml_bytes_written += len(payload)
             size = max(size, len(payload))
             wrote = True
             eml_relpath = target.relative_to(eml_dir).as_posix()
@@ -744,15 +1084,22 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
     if written is None:
         written = set()
     display = foldername or filename
-    if basedir is not None:
-        fullname = basedir / filename
-        if overwrite and fullname.exists():
-            if not quiet:
-                log.info("Deleting mbox %s at %s", filename, fullname)
-            try:
-                fullname.unlink()
-            except OSError as exc:
-                raise BackupWriteError(f"Failed deleting {fullname}: {exc}") from exc
+    mbox_path = basedir / filename if basedir is not None else None
+    if mbox_path is not None and basedir is not None:
+        try:
+            pending = _mbox_pending_path(basedir, mbox_path)
+            if overwrite:
+                if mbox_path.exists():
+                    _check_unlinked_mbox(basedir, mbox_path)
+                    if not quiet:
+                        log.info("Deleting mbox %s at %s", filename, mbox_path)
+                    mbox_path.unlink()
+                pending.unlink(missing_ok=True)
+                pending.with_suffix(".mbox-repair").unlink(missing_ok=True)
+            else:
+                _check_mbox_ready(mbox_path, pending)
+        except OSError as exc:
+            raise BackupWriteError(f"Failed preparing {mbox_path}: {exc}") from exc
     if eml_dir is not None and overwrite and eml_dir.exists():
         if not quiet:
             log.info("Deleting eml folder %s", eml_dir)
@@ -776,15 +1123,16 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
     biggest = 0
     output_bytes = 0
     t0 = time.monotonic()
-    mbox: IO[bytes] | None = None
     completed = False
     try:
-        if basedir is not None:
+        if mbox_path is not None and basedir is not None:
             try:
-                (basedir / filename).parent.mkdir(parents=True, exist_ok=True)
-                mbox = (basedir / filename).open("ab")
+                mbox_path.parent.mkdir(parents=True, exist_ok=True)
+                _check_unlinked_mbox(basedir, mbox_path)
+                # Retain the CLI's empty output when pending messages write only eml.
+                mbox_path.open("ab", buffering=0).close()
             except OSError as exc:
-                raise BackupWriteError(f"Failed opening {basedir / filename}: {exc}") from exc
+                raise BackupWriteError(f"Failed opening {mbox_path}: {exc}") from exc
         for msg_id, uid, size in ordered:
             if msg_id in written:
                 continue
@@ -826,8 +1174,9 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                     _bump_failure_bucket(progress, previous, -1)
                 meta, raw_bytes = entry
                 output = _write_message(raw_bytes, str(meta, "utf-8", "replace"), msg_id,
-                                        mbox=mbox, eml_dir=eml_dir, skip_mbox=skip_mbox,
-                                        skip_eml=skip_eml, thunderbird=thunderbird, filename=filename)
+                                        basedir=basedir, eml_dir=eml_dir, skip_mbox=skip_mbox,
+                                        skip_eml=skip_eml, thunderbird=thunderbird, filename=filename,
+                                        folder=display, progress=progress, log=log)
                 if output.wrote:
                     if output.wrote_mbox and index_mbox is not None:
                         index_mbox.mbox_written(msg_id)
@@ -852,13 +1201,8 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                         status_text += f" | {_subject_label(output.subject_value, 40)}"
                     spinner.status(status_text)
                     spinner.spin()
-            if mbox is not None:
-                try:
-                    mbox.flush()
-                except OSError as exc:
-                    raise BackupWriteError(f"Failed flushing {filename}: {exc}") from exc
             if index_mbox is not None:
-                index_mbox.batch_end(mbox.fileno() if mbox is not None else None)
+                index_mbox.batch_end()
             if index_eml is not None:
                 index_eml.batch_end()
             if on_fetch is not None:
@@ -870,12 +1214,6 @@ def download_messages(server: imaplib.IMAP4, filename: str, messages: dict[str, 
                 break
         completed = True
     finally:
-        if mbox is not None:
-            try:
-                mbox.close()
-            except OSError as exc:
-                if sys.exc_info()[0] is None:
-                    raise BackupWriteError(f"Failed closing {filename}: {exc}") from exc
         for writer in (index_mbox, index_eml):
             if writer is not None:
                 if completed:
@@ -904,6 +1242,7 @@ def scan_file(filename: str, overwrite: bool, nospinner: bool, basedir: Path, qu
     if overwrite:
         return {}
     full: Path | None = basedir / filename
+    _check_mbox_ready(full, _mbox_pending_path(basedir, full))
     if strict:
         try:
             full.stat()
@@ -1124,9 +1463,9 @@ def _normalized_index_root(root: str | Path) -> str:
 class IndexWriter:
     """Register written messages in the scan index; every failure disables the index only.
 
-    Rows are registered as messages are written but only committed at batch_end(),
-    so a process killed mid-batch leaves a fingerprint mismatch for the next run to
-    detect and rebuild from content (never an incorrect skip).
+    Rows are registered after the output is published (eml) or flushed (mbox)
+    and committed at batch_end(). If a complete output reaches disk without a
+    commit, a changed fingerprint lets the next scan rebuild the cache.
     """
 
     def __init__(self, index: ScanIndex, kind: str, root: str | Path, account: str, folder: str,
@@ -1212,11 +1551,11 @@ class IndexWriter:
             return
         conn = self._index._conn
         try:
-            if self._kind == "mbox" and mbox_fd is not None:
+            if self._kind == "mbox":
                 sink_id = self._ensure_sink()
                 if sink_id is None:
                     return
-                st = os.fstat(mbox_fd)
+                st = os.fstat(mbox_fd) if mbox_fd is not None else (self._root / self._relpath).stat()
                 conn.execute("UPDATE sink SET size = ?, mtime_ns = ? WHERE id = ?",
                              (st.st_size, st.st_mtime_ns, sink_id))
             conn.commit()
@@ -1468,12 +1807,13 @@ class ScanIndex:
                     except (sqlite3.Error, OSError) as exc:
                         self._handle_query_error(exc)
                 return None
+            full: Path | None = Path(root) / relpath
+            _check_mbox_ready(full, _mbox_pending_path(Path(root), full))
             if self._disabled:
                 return scan_file(relpath, False, nospinner, Path(root), quiet=quiet, log=log,
                                  strict=strict)
             try:
                 sink = self._get_sink("mbox", root, account, folder)
-                full: Path | None = Path(root) / relpath
                 if strict:
                     try:
                         full.stat()
@@ -1621,6 +1961,8 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
 
     A None entry means that format is not selected. Previous-root failures propagate: an
     inaccessible source must never look like an empty directory and trigger a full download.
+    Backup preparation recovers pending mbox writes and cleans abandoned eml temporaries
+    only in the current location; the individual scans do not modify their source.
 
     Args:
         scan_index: Optional rebuildable cache; it never supplies output writers.
@@ -1639,6 +1981,7 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
 
     Raises:
         OSError: If a configured previous root or folder output cannot be read.
+        BackupWriteError: If an mbox in the current location cannot be recovered safely.
     """
     previous_roots = list({_normalized_root(root): root for root in
                            (previous_basedir, previous_eml_root) if root is not None}.values())
@@ -1649,13 +1992,23 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
     def selected_root(root: Path | None, previous: Path | None) -> Path | None:
         if previous is None or overwrite:
             return None
-        current_key = _normalized_root(root) if root is not None else None
-        return None if _normalized_root(previous) == current_key else previous
+        if root is not None:
+            if _normalized_root(root) == _normalized_root(previous):
+                return None
+            with contextlib.suppress(FileNotFoundError):
+                if root.samefile(previous):
+                    raise OSError(f"当前位置与旧备份位置通过不同路径指向同一个目录：{root}；{previous}")
+        return previous
 
     old_mbox_root = selected_root(basedir, previous_basedir)
     old_eml_root = selected_root(eml_root, previous_eml_root)
     local_mbox: dict[str, str] | None = None
     if basedir is not None:
+        if not overwrite:
+            try:
+                _recover_mbox_append(basedir, basedir / mbox_relpath, log)
+            except OSError as exc:
+                raise BackupWriteError(str(exc)) from exc
         if scan_index is not None:
             local_mbox = scan_index.local_mbox_ids(basedir, account, folder, mbox_relpath,
                                                    overwrite, nospinner, quiet, log) or {}
@@ -1672,6 +2025,7 @@ def local_snapshots(scan_index: ScanIndex | None, basedir: Path | None, eml_root
             local_mbox.update(old)
     local_eml: dict[str, str] | None = None
     if eml_root is not None:
+        _cleanup_eml_temporaries(eml_root / eml_relpath, folder, log)
         if scan_index is not None:
             local_eml = scan_index.local_eml_ids(eml_root, account, folder, eml_relpath,
                                                  overwrite, nospinner, quiet, log) or {}

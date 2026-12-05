@@ -3842,6 +3842,26 @@ def test_worker_marks_failed_folder_size_unknown(app, monkeypatch, tmp_path):
     assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in events
 
 
+def test_worker_reports_current_mbox_recovery_failure(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("recovery", 1)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    account = _worker_account("recovery")
+    target = tmp_path / account["user"] / "INBOX.mbox"
+    target.parent.mkdir()
+    record = g.core._mbox_pending_path(tmp_path, target)
+    record.parent.mkdir()
+    record.write_bytes(b"ambiguous record\n")
+    _drain_worker_events(app)
+
+    app._backup_account_thread(account, str(tmp_path), app.events, logging.getLogger("test.recovery"),
+                               g.threading.Event())
+    (failure,) = [event for event in _drain_worker_events(app) if event[0] == "account_failed"]
+    assert failure[1] == account["id"] and str(target) in failure[2] and "invalid append record" in failure[2]
+    assert server.body_fetches == [] and record.read_bytes() == b"ambiguous record\n" and not target.exists()
+
+
 def test_worker_unreadable_previous_root_fails_before_connect(app, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(g.core, "connect_and_login",
