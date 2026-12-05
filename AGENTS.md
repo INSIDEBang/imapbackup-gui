@@ -65,4 +65,5 @@ basedpyright imapbackup_gui.py
 
 - 未经用户明确要求，不创建分支，不执行 commit、push、tag 或 PR；包括 amend 和强推。
 - 分支名使用 `<type>/<full-description>`。PR 只发往 `INSIDEBang/imapbackup-gui`，不得发往上游 `rcarmo/imapbackup`
-- commit message 使用英文 Conventional Commit：`<type>[(<scope>)]: <description>`；正文也使用英文，scope 可省略
+- 分支合并时使用 `--no-ff`，并使用 Git 默认生成的消息。
+- 非合并提交的消息使用英文 Conventional Commit：`<type>[(<scope>)]: <description>`；正文也使用英文，scope 可省略
