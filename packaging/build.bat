@@ -4,11 +4,11 @@ REM 在仓库根目录运行：packaging\build.bat
 REM
 REM 前置条件：
 REM   .venv\Scripts\python.exe 里装了 PyInstaller 6.x（系统 python 是 Store 占位符，不能用）
-REM   Inno Setup 6.x 已安装；若装别处，改下面的 ISCC
+REM   Inno Setup 7.x 已安装；若装别处，改下面的 ISCC
 
 setlocal
 set PY=.venv\Scripts\python.exe
-set ISCC=D:\Applications\Inno Setup 6\ISCC.exe
+set ISCC=D:\Applications\Inno Setup 7\ISCC.exe
 set SCRIPT_DIR=%~dp0
 set REPO_DIR=%SCRIPT_DIR%..
 
@@ -21,7 +21,7 @@ if not exist "%PY%" (
 )
 if not exist "%ISCC%" (
     echo [错误] 找不到 %ISCC%
-    echo        安装 Inno Setup 6，或把上面那行改成你的 ISCC.exe 实际路径。
+    echo        安装 Inno Setup 7，或把上面那行改成你的 ISCC.exe 实际路径。
     exit /b 1
 )
 
@@ -46,6 +46,6 @@ if errorlevel 1 (
 
 echo.
 echo == 完成 ==
-echo 安装程序：dist\installer\imapbackup-gui-setup-1.6.0.exe
+echo 安装程序：dist\installer\imapbackup-gui-setup-1.6.1.exe
 echo 散包目录：dist\imapbackup_gui\
 endlocal

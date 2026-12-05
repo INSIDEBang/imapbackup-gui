@@ -214,7 +214,7 @@ def test_download_messages_writes_both_formats(tmp_path):
                         eml_dir=tmp_path / "eml" / "INBOX", foldername="INBOX", verbose=0)
 
     assert all(items == m.BODY_FETCH_ITEMS for _, items in server.fetches), server.fetches
-    assert server.body_fetches == [[1, 2]], server.body_fetches
+    assert server.body_fetches == [[1], [2]], server.body_fetches
 
     mbox_bytes = (tmp_path / "mbox" / "INBOX.mbox").read_bytes()
     assert b"From nobody " in mbox_bytes
@@ -286,7 +286,7 @@ def test_should_stop_cancels_mid_folder(tmp_path):
                         tmp_path / "mbox", False, False, NullLog(),
                         eml_dir=tmp_path / "eml" / "INBOX", foldername="INBOX",
                         report=seen.append, should_stop=lambda: len(seen) >= 1)
-    assert server.body_fetches == [[1, 2]], server.fetches
+    assert server.body_fetches == [[1]], server.fetches
     assert len(seen) == 1, seen
     assert (tmp_path / "mbox" / "INBOX.mbox").exists()
     assert len(list((tmp_path / "eml" / "INBOX").rglob("*.eml"))) == 1

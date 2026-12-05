@@ -8,8 +8,9 @@ Design decisions live in docs/adr/ and CONTEXT.md; the issue trail is under
    no core logic is copied.
  - Accounts (name/address/server/SSL/port/DPAPI-encrypted password, folder and
    format choices) live in the settings page; the backup page shows the selected
-   account's detail read-only and runs one account at a time, or all of them in
-   list order (ADR 0010). The account directory name is always the email address.
+   account's detail read-only and runs accounts independently (ADR 0012), each
+   from its own backup-root snapshot (ADR 0019). The account directory name is
+   always the email address.
  - All IMAP work runs on a worker thread; UI updates flow through a queue polled
    by Tk's after() — widgets are never touched off the main thread.
  - Per-message rows come from the structured report dict; Stop uses the
@@ -17,7 +18,7 @@ Design decisions live in docs/adr/ and CONTEXT.md; the issue trail is under
  - The core's Spinner auto-disables and nospinner=True is passed anyway: nothing
    is ever written to stdout.
  - Logs go to %LOCALAPPDATA%\\imapbackup-gui\\log\\run-YYYY-MM-DD.log (daily file);
-   UI settings (column widths, window state, accounts and the shared backup root)
+   UI settings (column widths, window state, accounts and the default backup root)
    go to the same app-data directory and are independently removable by the
    uninstaller.
 
@@ -26,7 +27,7 @@ contributors listed in imapbackup312.py.
 """
 from __future__ import annotations
 
-__version__ = "1.6.0"  # 与 imapbackup312.__version__ 同一个号（项目统一版本，冒烟 version.sync 守卫）
+__version__ = "1.6.1"  # 与 imapbackup312.__version__ 同一个号（项目统一版本，冒烟 version.sync 守卫）
 __author__ = "Chen Chong"
 __copyright__ = "(C) 2026 Chen Chong. Code under MIT License."
 
@@ -54,6 +55,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
+from uuid import UUID
 
 import imapbackup312 as core
 import imapbackup_tray
@@ -87,9 +89,7 @@ PHASE_BACKING = "backing"
 PHASE_STOPPING = "stopping"
 ACTIVE_PHASES = (PHASE_CONNECTING, PHASE_SCANNING, PHASE_BACKING, PHASE_STOPPING)
 
-# 完成冷却＝绿勾显示窗＝「备份所选」跳过窗，同一个常量（ADR 0012）：刚跑完的账户短时间内
-# 不被批量入口重连重扫，但右下「开始备份」可绕过它立即更新这一个账户。
-DONE_COOLDOWN_S = 60
+DONE_ICON_TTL_S = 60              # 完成绿勾的显示时长（秒）：只作结果反馈
 STOPPED_ICON_TTL_S = 5            # 已停止灰方块的显示窗（秒）：停止是用户发起的，只需一个短反馈
 QUIT_STOP_TIMEOUT_S = 15.0        # 退出时等各账户写完当前封、干净收尾的上限，超时强退
 SCAN_ICON_COLOR = "#2b6fd0"       # 统计中（含连接）：蓝色扫描
@@ -132,7 +132,7 @@ LIST_PLACEHOLDER_TEXT = "开始备份后，这里会列出本次备份的每封�
 APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppDataLocal") / "imapbackup-gui"
 COLUMN_CONFIG_PATH = APP_DATA_DIR / "treeview-columns.json"
 MAIL_COLUMNS = ("from", "subject", "when", "folder", "size")
-UI_SETTINGS_VERSION = 2
+UI_SETTINGS_VERSION = 3
 DEFAULT_WINDOW_WIDTH = 960
 DEFAULT_WINDOW_HEIGHT = 736
 MIN_WINDOW_WIDTH = 800
@@ -220,7 +220,9 @@ FOLDER_LOAD_FAIL_HINT = "文件夹清单加载失败：{reason}，点右上角�
 FOLDER_LOAD_NO_PASSWORD_HINT = "该账户未保存密码，点右上角刷新补录"
 FOLDER_LOAD_INCOMPLETE_HINT = "连接信息不完整，请到设置页「账户」补全"
 FOLDER_FAIL_REASON_MAX = 40   # 失败原因进提示行前的截断长度（防爆宽）
-FOLDER_LOADING_TEXT = "正在加载邮箱文件夹…"   # 加载态（Q2）：树区整体替换为居中 spinner + 这行文案
+FOLDER_LOADING_TEXT = "正在加载邮箱文件夹…"
+FOLDER_SIZE_LOADING_TEXT = f"云端大小：{SPINNER_FRAMES[0]}"
+FOLDER_SIZE_SCANNING_TEXT = "云端大小：统计中…"
 
 # 保存反馈（Q5/Q9/Q10）：保存按钮旁的状态文案，一套出口，不再弹 messagebox。
 SAVE_STATUS_OK_TEXT = "已保存"
@@ -244,7 +246,47 @@ ACCOUNT_LIST_TITLE = "账户"          # 备份页左侧列表的带标题边框
 ACCOUNT_NAME_FALLBACK = "未命名账户"
 DEFAULT_ACCOUNT_SSL = True
 DEFAULT_ACCOUNT_PORT = "993"
-DEFAULT_BACKUP_ROOT = str(Path.home() / "邮箱备份")
+
+
+def default_backup_root() -> str:
+    """解析当前 Windows 用户实际下载文件夹下的默认备份位置。
+
+    Returns:
+        Windows 已知文件夹「下载」下的「邮件备份」；解析失败时回退到主目录的 Downloads。
+    """
+    fallback = Path.home() / "Downloads" / "邮件备份"
+    if sys.platform != "win32":
+        return str(fallback)
+    try:
+        class KnownFolderId(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                        ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+        folder_id = KnownFolderId.from_buffer_copy(bytearray(
+            UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le))
+        path = ctypes.c_wchar_p()
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        get_folder = shell32.SHGetKnownFolderPath
+        free = ole32.CoTaskMemFree
+        get_folder.argtypes = [ctypes.POINTER(KnownFolderId), ctypes.c_uint32,
+                               ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+        get_folder.restype = ctypes.c_long
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        result = get_folder(ctypes.byref(folder_id), 0, None, ctypes.byref(path))
+        if result != 0 or not path.value:
+            return str(fallback)
+        try:
+            return str(Path(path.value) / "邮件备份")
+        finally:
+            free(path)
+    except (OSError, AttributeError, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).debug("默认备份位置解析失败：%s", exc)
+        return str(fallback)
+
+
+DEFAULT_BACKUP_ROOT = default_backup_root()
 CARD_EMPTY_TEXT = "—"               # 未选中账户时只读信息卡的占位
 # 密码框的固定掩码：8 颗星，不回显内容也不透露真实位数；同时充当「未改动」哨兵——
 # 原样保存 = 不修改已存密文，清空 = 删除已存密码，其余内容按新密码加密（见 _on_account_save）。
@@ -263,9 +305,13 @@ QUEUED_STATUS_TEXT = "排队中…"
 CONNECTING_STATUS_TEXT = "正在连接…"
 ACCOUNTS_HINT_TEXT = ("在这里维护每个账户的连接信息；密码经系统加密后只保存在本机。\n"
                       "账户名称只用于界面区分，备份目录始终按邮箱地址命名。")
-BACKUP_ROOT_HINT_TEXT = ("所有账户共用这一个备份位置；每个账户的备份分别保存在该位置下、"
-                         "以邮箱地址命名的目录里。")
-BACKUP_ROOT_SETTINGS_HINT = "（在设置页「备份」中修改）"
+BACKUP_ROOT_HINT_TEXT = ("默认位置只用于预填新账户；修改它不会改变已有账户。"
+                         "每个账户可在「账户」里设置自己的当前备份位置。")
+BACKUP_ROOT_SETTINGS_HINT = "（在设置页「账户」中修改）"
+ACCOUNT_BACKUP_ROOT_LABEL = "当前备份位置："
+PREVIOUS_BACKUP_ROOT_LABEL = "旧备份根目录："
+PREVIOUS_BACKUP_ROOT_HINT = ("请选择包含账号文件夹的上一层，不要选择账号文件夹本身；"
+                             "程序会在旧备份根目录后拼接邮箱地址。")
 
 # 备份预检弹窗：点「开始备份/备份所选」后先串行检测各账户连接，全过才并发同步（ADR 0011）。
 # 关闭弹窗 = 终止本次备份；密码错误弹密码补录窗（重试 / 跳过该账户）。
@@ -310,9 +356,6 @@ QUIT_CONFIRM_TEXT = ("仍有 {n} 个账户正在备份。\n\n"
                      "退出将先停止这些备份（当前邮件写完后干净退出），确定要退出吗？")
 QUIT_CONFIRM_BTN = "退出程序"
 QUIT_WAITING_TEXT = "正在停止，等待 {n} 个账户收尾…"
-COOLING_WARN_TITLE = "账户刚完成备份"
-COOLING_WARN_TEXT = ("以下账户刚完成备份，{cooldown} 秒内不会被「备份所选」重复启动：\n{names}\n\n"
-                     "想立即更新其中某个账户，选中它后点右下角「开始备份」。")
 ACTIVE_DELETE_WARN_TITLE = "账户正在备份"
 ACTIVE_DELETE_WARN_TEXT = "请先停止该账户的备份，再删除账户。"
 SETTINGS_HINT_TEXT = ("托盘图标（任务栏右下角通知区域）从程序启动起常驻，直到退出：左键单击它恢复窗口，右键菜单可停止备份或退出。\n"
@@ -482,6 +525,19 @@ def widget_state(widget: tk.Widget) -> str:
     return str(widget.cget("state"))
 
 
+def _wrap_label_to_width(label: tk.Label) -> None:
+    """把说明文字的换行宽度钉在控件实际宽度，避免固定 wraplength 超出可用宽时被截断。
+
+    Args:
+        label: 已放进布局的说明 Label；宽度由容器结算，换行宽度随 `<Configure>` 追平。
+    """
+    def on_configure(event) -> None:
+        if event.width > 1 and int(label.cget("wraplength")) != event.width:
+            label.configure(wraplength=event.width)
+
+    label.bind("<Configure>", on_configure)
+
+
 def _make_equal_button_row(parent: tk.Widget, specs: list[tuple[str, Callable[[], None]]]) -> list[ttk.Button]:
     """弹窗按钮排（messagebox 口径）：同排按钮等宽、间隔精确 BTN_GAP、整排居中。
 
@@ -568,10 +624,11 @@ def decide_close(preference: str, *, hidden: bool) -> str:
     return "ask"
 
 
-def new_account() -> dict:
+def new_account(default_root: str = DEFAULT_BACKUP_ROOT) -> dict:
     """新建一个账户记录：除稳定 id 外都是默认值（还没有地址、服务器与密码）。"""
     return {"id": uuid.uuid4().hex, "name": "", "user": "", "server": "",
             "ssl": DEFAULT_ACCOUNT_SSL, "port": DEFAULT_ACCOUNT_PORT,
+            "backup_root": default_root, "check_previous_root": False, "previous_backup_root": "",
             "folders": [], "mbox": False, "eml": True}
 
 
@@ -593,6 +650,15 @@ def parse_account(raw: object) -> dict | None:
     account_id = raw.get("id")
     if not isinstance(account_id, str) or not account_id:
         return None
+    backup_root = raw.get("backup_root")
+    check_previous = raw.get("check_previous_root", False)
+    previous_root = raw.get("previous_backup_root", "")
+    if not isinstance(check_previous, bool):
+        logging.getLogger("gui").warning("账户 %s 的旧备份位置开关损坏，已禁用", account_id)
+        check_previous = False
+    if not isinstance(previous_root, str):
+        logging.getLogger("gui").warning("账户 %s 的旧备份位置损坏，已留空", account_id)
+        previous_root = ""
     account = {"id": account_id,
                "name": raw.get("name") if isinstance(raw.get("name"), str) else "",
                "user": raw.get("user") if isinstance(raw.get("user"), str) else "",
@@ -601,7 +667,9 @@ def parse_account(raw: object) -> dict | None:
                "ssl": raw.get("ssl") if isinstance(raw.get("ssl"), bool) else DEFAULT_ACCOUNT_SSL,
                "mbox": raw.get("mbox") if isinstance(raw.get("mbox"), bool) else False,
                "eml": raw.get("eml") if isinstance(raw.get("eml"), bool) else True,
-               "folders": []}
+               "backup_root": backup_root.strip() if isinstance(backup_root, str) else "",
+               "check_previous_root": check_previous,
+               "previous_backup_root": previous_root.strip(), "folders": []}
     cipher = raw.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
         account["password_dpapi"] = cipher
@@ -621,7 +689,12 @@ def account_record(account: dict) -> dict:
               "port": str(account.get("port", DEFAULT_ACCOUNT_PORT)),
               "folders": [name for name in account.get("folders", []) if isinstance(name, str) and name],
               "mbox": bool(account.get("mbox", False)),
-              "eml": bool(account.get("eml", True))}
+              "eml": bool(account.get("eml", True)),
+              "backup_root": account.get("backup_root", "")
+              if isinstance(account.get("backup_root"), str) else "",
+              "check_previous_root": bool(account.get("check_previous_root", False)),
+              "previous_backup_root": account.get("previous_backup_root", "")
+              if isinstance(account.get("previous_backup_root"), str) else ""}
     cipher = account.get("password_dpapi")
     if isinstance(cipher, str) and cipher:
         record["password_dpapi"] = cipher
@@ -647,7 +720,7 @@ def _format_eta(seconds: float) -> str:
     return f"{minutes // 60} 小时 {minutes % 60} 分钟"
 
 
-SPEED_WINDOW_S = 120.0   # 速率/ETA 的读数窗：要宽到能跨过一批下载之间的空档，否则整窗只剩零星样本
+SPEED_WINDOW_S = 120.0   # 速率/ETA 的读数窗：要宽到能跨过大邮件下载期间的空档，否则整窗只剩零星样本
 
 
 class SpeedTracker:
@@ -708,10 +781,10 @@ def account_rates(state: dict, now: float) -> tuple[float, float, float | None] 
 
 # ---------------------------------------------------------------- 诊断采样（规格 §7）
 
-DIAG_SCHEMA_VERSION = 2
+DIAG_SCHEMA_VERSION = 3
 DIAG_APP_NAME = "imapbackup-gui"
 DIAG_SAMPLE_INTERVAL_S = 10.0   # 每个活动账户的 sample 间隔；phase 行写出后重新计时
-DIAG_BATCH_WINDOW_S = 10.0      # fetch_ms_avg/p95 只统计最近这么久完成的批次
+DIAG_FETCH_WINDOW_S = 10.0      # fetch_ms_avg/p95 只统计最近这么久完成的单封取信
 DIAG_RETENTION_DAYS = 14        # 诊断文件保留天数：日期早于它的 diag-*.jsonl 被清理
 DIAG_FILE_RE = re.compile(r"diag-(\d{4}-\d{2}-\d{2})\.jsonl")
 DIAG_REASONS = frozenset({"abort", "oserror", "bye"})   # reconnect_reason 只认核心的三个类别
@@ -721,9 +794,8 @@ DIAG_FIELDS = (
     "ts", "schema", "app", "run", "event", "account", "host", "folder", "phase",
     "done_msgs", "done_bytes", "pending_msgs", "pending_bytes",
     "rate_msgs_per_min", "rate_bytes_per_s", "eta_s",
-    "batch_msgs", "batch_bytes", "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
-    "inflight_msgs", "inflight_bytes", "inflight_elapsed_s",
-    "quota_wait_s",
+    "fetch_ms_avg", "fetch_ms_p95", "fetch_ms_max",
+    "inflight_bytes", "inflight_elapsed_s",
     "fetch_failed", "fetch_failed_missing", "fetch_failed_no_bad", "fetch_failed_malformed",
     "fetch_failed_timeout",
     "folder_failures",
@@ -750,11 +822,11 @@ class AccountStats:
     progress: core.DownloadProgress = field(default_factory=core.DownloadProgress)
     index: core.IndexStats = field(default_factory=core.IndexStats)
     reconnect: core.ReconnectStats = field(default_factory=core.ReconnectStats)
-    batches: tuple[tuple[float, float], ...] = ()   # (完成时刻 monotonic, 取信耗时 ms)，只留最近一个窗口
+    fetches: tuple[tuple[float, float], ...] = ()   # (完成时刻 monotonic, 单封取信耗时 ms)，只留最近一个窗口
 
 
 def _p95(values: list[float]) -> float:
-    """最近邻法的 95 分位（样本是少量批次耗时，不做插值）。"""
+    """最近邻法的 95 分位（样本是少量单封取信耗时，不做插值）。"""
     ordered = sorted(values)
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
 
@@ -1158,7 +1230,7 @@ def _dpapi_decrypt(cipher: str) -> str | None:
 class BackupApp:
     """Single-window layout: the backup page is an account list plus the selected account's
     detail (read-only card, folder tree, Notebook 邮件列表/运行日志, status bar); the settings
-    page holds the accounts and the shared backup root."""
+    page holds the accounts, their current backup roots and the default backup root."""
 
     def __init__(self) -> None:
         self.root = tk.Tk()
@@ -1184,7 +1256,8 @@ class BackupApp:
         self._selected_account_id: str | None = selected if selected in {a["id"] for a in self.accounts} \
             else (self.accounts[0]["id"] if self.accounts else None)
         self._ui_settings["selected_account"] = self._selected_account_id
-        self.backup_root_var = tk.StringVar(value=self._ui_settings.get("backup_root") or DEFAULT_BACKUP_ROOT)
+        self.backup_root_var = tk.StringVar(
+            value=self._ui_settings.get("default_backup_root") or DEFAULT_BACKUP_ROOT)
         self._states: dict[str, dict] = {}      # 每账户独立状态（连接、文件夹树、邮件行、计数、进度）
         self._editing_account_id: str | None = None
         # 每账户独立的协作停止信号（ADR 0012）：停一个账户不影响其余；账户启动时建、终态后留着
@@ -1196,8 +1269,6 @@ class BackupApp:
         # 诊断采样（规格 §7）：写入器，以及 worker 发布、主线程只读的每账户统计快照
         self._diag = Diagnostics(self.log)
         self._diag.rotate()   # 启动时清一次过期诊断文件，每次运行开始时再清
-        # 进程内在途正文字节预算（ADR 0017）：一个额度管住所有账户线程的同时取信
-        self._fetch_quota = core.FetchQuota()
         self._account_stats: dict[str, AccountStats] = {}
         self._account_stats_lock = threading.Lock()
         # 左栏勾选（「备份所选」跑哪些账户）：纯界面态，不落盘；新建/读入的账户默认勾上
@@ -1212,7 +1283,10 @@ class BackupApp:
         self._folder_nodes: dict[tuple[str, ...], dict] = {}
         self._folder_clickables: list[tuple[tk.Label, str]] = []
         self._run_spinner_job: str | None = None  # root.after id，备份运行中开始按钮的转圈帧链
-        self._loading_folder_ids: set[str] = set()  # 静默拉文件夹清单的去重：同一账户不重复起线程
+        self._loading_folder_ids: set[str] = set()  # 活动文件夹 worker 去重：清单加载 + 后台大小预览
+        self._folder_list_loading_ids: set[str] = set()  # 仅文件夹清单未到达时遮挡树并禁用开始
+        self._folder_preview_stop_events: dict[str, threading.Event] = {}
+        self._folder_preview_ignored_ids: set[str] = set()  # 备份开始后忽略迟到的预览事件
         # 交互式拉取（手动刷新）的账户集合：认证失败只有它们才弹密码补录，被动拉取一律只提示
         self._interactive_folder_loads: set[str] = set()
         self._config_enabled = True   # 配置区当前启停；_set_config_enabled 维护，供文件夹工具按钮裁决
@@ -1273,7 +1347,8 @@ class BackupApp:
         self._refresh_edit_list(self.accounts[0]["id"] if self.accounts else None)
         self._render_account_detail()
         self._update_start_state()
-        self._maybe_load_folders(self._selected_account_id)   # 启动静默拉选中账户的文件夹清单
+        for account in self.accounts:
+            self._maybe_load_folders(account["id"])
         self._show_page(PAGE_BACKUP)
         # 窗口真正落地后再摆一次几何：菜单栏在落地前会把客户区高度吃掉一截（真机实测默认 736
         # 变成 716），落地后设置才生效、所见即所得。最大化时不许再动——ADR 0008 要求先恢复
@@ -1674,7 +1749,7 @@ class BackupApp:
         inner.columnconfigure(1, weight=0)   # 值列不拉伸：同「账户信息」封顶口径
         self._card_inners.append(inner)
 
-        root_caption = tk.Label(inner, text="备份保存位置：")
+        root_caption = tk.Label(inner, text=ACCOUNT_BACKUP_ROOT_LABEL)
         root_caption.grid(row=0, column=0, sticky="e", pady=3)
         self._card_caption_labels.append(root_caption)
         root_var = tk.StringVar(value=CARD_EMPTY_TEXT)
@@ -1688,7 +1763,10 @@ class BackupApp:
         self._card_fits.append({"key": "root", "var": root_var, "label": self.card_root_label,
                                 "caption": root_caption, "tails": [hint_label], "group": group})
         self._bind_tip(self.card_root_label, root_var, lambda: self._card_full.get("root", ""))
-        self.backup_root_var.trace_add("write", lambda *_a: self._render_backup_root())
+        self.card_previous_label = tk.Label(inner, text="", anchor="w", justify="left",
+                                            foreground=EMPTY_HINT_FG, wraplength=TIP_WRAP)
+        self.card_previous_label.grid(row=2, column=0, columnspan=3, sticky="w", pady=3)
+        self.card_previous_label.grid_remove()
         group.bind("<Configure>", lambda _e: self._fit_card_values())
 
         fmt_row = tk.Frame(inner)
@@ -1766,7 +1844,7 @@ class BackupApp:
         # 位置与宽高不归 grid：宽听 _fit_top_columns（上部两栏 3:2），高听 _sync_top_region_height。
         self.folder_group = group
         group.columnconfigure(0, weight=1)
-        group.rowconfigure(1, weight=1)
+        group.rowconfigure(2, weight=1)
 
         # 内容四边内边距统一 CARD_PAD（用户选定）：toolbar 顶左、树区左下同值，滚条仍贴面板右内沿。
         toolbar = tk.Frame(group)
@@ -1799,12 +1877,16 @@ class BackupApp:
         # 目标，单行放不下"点箭头=展开、点名字=勾选"两个动作。这里箭头和名称都是真控件，命中区明确。
         # 高度只给 1px 的最小请求：grid 行不会缩到请求高以下，请求大了（曾是 200px）会把整个
         # grid 布局顶出卡片、盖掉 LabelFrame 底边框（用户截图「下边线没了」的根因）；
-        # 实际高度由 row=1 的 weight=1 吃满卡高（高听 _sync_top_region_height）。
+        # 实际高度由 row=2 的 weight=1 吃满卡高（高听 _sync_top_region_height）。
+        self.folder_size_summary_var = tk.StringVar()
+        self.folder_size_summary = tk.Label(group, textvariable=self.folder_size_summary_var, anchor="w")
+        self.folder_size_summary.grid(row=1, column=0, columnspan=2, sticky="we",
+                                      padx=CARD_PAD, pady=(4, 0))
         self.folder_canvas = tk.Canvas(group, highlightthickness=0, height=1)
-        self.folder_canvas.grid(row=1, column=0, sticky="nsew", padx=(CARD_PAD, 0), pady=(4, CARD_PAD))
+        self.folder_canvas.grid(row=2, column=0, sticky="nsew", padx=(CARD_PAD, 0), pady=(4, CARD_PAD))
         # 滚条紧贴面板内沿（右边不留白），与下方"邮件列表/运行日志"页签里的滚条贴边方式一致
         folder_scroll = ttk.Scrollbar(group, orient="vertical", command=self._folder_scroll_command)
-        folder_scroll.grid(row=1, column=1, sticky="ns", pady=(4, CARD_PAD))
+        folder_scroll.grid(row=2, column=1, sticky="ns", pady=(4, CARD_PAD))
         self.folder_scroll = folder_scroll
         self.folder_canvas.configure(yscrollcommand=folder_scroll.set)
         self.folder_inner = tk.Frame(self.folder_canvas)
@@ -1812,7 +1894,7 @@ class BackupApp:
         self.folder_inner.bind("<Configure>", self._on_folder_inner_configure)
         # 树区宽度一变就重算名称截断（窗口缩放 / 分栏比例变化都从这里进，双向恢复全文）
         self.folder_canvas.bind("<Configure>", self._on_folder_canvas_configure)
-        self.folder_ph = self._empty_hint(group, FOLDER_PLACEHOLDER_TEXT, 1, 0)
+        self.folder_ph = self._empty_hint(group, FOLDER_PLACEHOLDER_TEXT, 2, 0)
         # 加载态（Q2）：拉取清单期间动画层盖住整个树区（含滚条列），树与旧内容不接受交互；
         # 只 grid_remove 收放，树与滚条的格位参数不用动（_show_folder_loading）。
         self.folder_loading = tk.Frame(group)
@@ -1901,7 +1983,7 @@ class BackupApp:
         self._make_sash(outer, "settings", gap=8)
 
     def _build_accounts_settings(self, parent: tk.Frame, title: str) -> None:
-        """「账户」分类：左账户列表 + 新增/删除，右连接设置编辑表单 + 保存。
+        """「账户」分类：左账户列表 + 新增/删除，右连接与当前备份位置编辑表单 + 保存。
 
         Note:
             保存是显式动作（含校验与落盘）：表单里可能只填了一半，逐键生效会把半成品写进设置。
@@ -1966,6 +2048,9 @@ class BackupApp:
         self._acct_ssl_var = tk.BooleanVar(value=DEFAULT_ACCOUNT_SSL)
         self._acct_port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         self._acct_password_var = tk.StringVar()
+        self._acct_backup_root_var = tk.StringVar()
+        self._acct_check_previous_var = tk.BooleanVar(value=False)
+        self._acct_previous_root_var = tk.StringVar()
         # 行序与收件服务器那排照 foxmail 的连接设置：类型置顶，SSL 与端口并进服务器行
         tk.Label(form, text="邮箱类型：").grid(row=0, column=0, sticky="e", padx=(0, 4), pady=3)
         tk.Label(form, text=MAIL_TYPE_TEXT, anchor="w").grid(row=0, column=1, columnspan=4, sticky="w", pady=3)
@@ -1989,10 +2074,31 @@ class BackupApp:
         tk.Label(form, text="密码：").grid(row=4, column=0, sticky="e", padx=(0, 4), pady=3)
         self._acct_password_entry = tk.Entry(form, textvariable=self._acct_password_var, show="*")
         self._acct_password_entry.grid(row=4, column=1, columnspan=4, sticky="we", pady=3)
+        root_row = tk.Frame(form)
+        root_row.grid(row=5, column=1, sticky="we", pady=3)
+        self._acct_backup_root_entry = self._make_backup_root_row(
+            root_row, self._acct_backup_root_var, self._on_use_default_backup_root)
+        form_entries.append(self._acct_backup_root_entry)
+        self._acct_check_previous = tk.Checkbutton(
+            form, text="检查旧备份位置（只读参与判重）", variable=self._acct_check_previous_var,
+            anchor="w")
+        self._acct_check_previous.grid(row=6, column=1, sticky="w", pady=3)
+        previous_row = tk.Frame(form)
+        previous_row.grid(row=7, column=1, sticky="we", pady=3)
+        self._acct_previous_root_entry, self._acct_previous_root_browse = self._make_previous_root_row(
+            previous_row, self._acct_previous_root_var, self._acct_check_previous_var,
+            self._choose_previous_backup_root)
+        form_entries.append(self._acct_previous_root_entry)
+        self._acct_previous_root_hint = tk.Label(
+            form, text=PREVIOUS_BACKUP_ROOT_HINT, anchor="w", justify="left",
+            foreground=EMPTY_HINT_FG, wraplength=320)
+        self._acct_previous_root_hint.grid(row=8, column=1, columnspan=4, sticky="we",
+                                           padx=(0, 4), pady=(0, 3))
+        _wrap_label_to_width(self._acct_previous_root_hint)
         # 保存反馈（Q5/Q9）：状态文案与保存按钮同排、贴在按钮旁 8px，约 3 秒自动消失
         # 按钮自然宽（Q8）：与弹窗按钮、messagebox 同口径，不设 width=10
         save_row = tk.Frame(form)
-        save_row.grid(row=5, column=1, sticky="w", pady=(6, 0))
+        save_row.grid(row=9, column=1, sticky="w", pady=(6, 0))
         ttk.Button(save_row, text="保存", command=self._on_account_save).pack(side="left")
         self._account_save_status = tk.Label(save_row, text="")
         self._account_save_status.pack(side="left", padx=(8, 0))
@@ -2014,12 +2120,62 @@ class BackupApp:
         entry.grid(row=row, column=1, sticky="we", pady=3)
         return entry
 
+    def _make_backup_root_row(self, row: tk.Frame, var: tk.StringVar,
+                              use_default: Callable) -> tk.Entry:
+        """路径输入 + 浏览 + 使用默认位置；编辑表单与新增弹窗共用同一组动作。"""
+        tk.Label(row, text=ACCOUNT_BACKUP_ROOT_LABEL).pack(side="left")
+        entry = tk.Entry(row, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row, text="浏览…", width=-1,
+                   command=lambda: self._choose_backup_root(var)).pack(side="left")
+        ttk.Button(row, text="使用默认位置", width=-1,
+                   command=use_default).pack(side="left", padx=(BTN_GAP, 0))
+        entry.bind("<Button-3>", self._on_entry_context)
+        return entry
+
+    def _make_previous_root_row(self, row: tk.Frame, var: tk.StringVar,
+                                check_var: tk.BooleanVar, choose: Callable) -> tuple[tk.Entry, ttk.Button]:
+        """旧备份根目录输入 + 浏览；未开启检查时两者一起禁用，已填路径保留。"""
+        tk.Label(row, text=PREVIOUS_BACKUP_ROOT_LABEL).pack(side="left")
+        entry = tk.Entry(row, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        browse = ttk.Button(row, text="浏览…", width=-1, command=choose)
+        browse.pack(side="left")
+        entry.bind("<Button-3>", self._on_entry_context)
+
+        def sync_enabled(*_args) -> None:
+            entry.configure(state="normal" if check_var.get() else "disabled")
+            browse.state(["!disabled"] if check_var.get() else ["disabled"])
+
+        check_var.trace_add("write", sync_enabled)
+        sync_enabled()
+        return entry, browse
+
+    def _choose_backup_root(self, var: tk.StringVar) -> None:
+        initial = var.get().strip() or self.backup_root_var.get().strip() or str(Path.home())
+        chosen = filedialog.askdirectory(parent=self.root, title="选择备份保存位置", initialdir=initial)
+        if chosen:
+            var.set(Path(chosen).as_posix())
+
+    def _choose_previous_root_var(self, var: tk.StringVar) -> None:
+        initial = var.get().strip() or str(Path.home())
+        chosen = filedialog.askdirectory(
+            parent=self.root, title="选择旧备份根目录（包含账号文件夹的上一层）", initialdir=initial)
+        if chosen:
+            var.set(Path(chosen).as_posix())
+
+    def _choose_previous_backup_root(self) -> None:
+        self._choose_previous_root_var(self._acct_previous_root_var)
+
+    def _on_use_default_backup_root(self) -> None:
+        self._acct_backup_root_var.set(self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
+
     def _fit_account_form_block(self, event) -> None:
         """把账户表单块宽度钉在 min(宿主宽, ACCOUNT_FORM_MAX_WIDTH)：块内拉伸、块外留白。"""
         self._account_form_block.place_configure(width=min(int(event.width), ACCOUNT_FORM_MAX_WIDTH))
 
     def _build_backup_settings(self, parent: tk.Frame, title: str) -> None:
-        """「备份」分类：全局唯一的备份保存位置（所有账户共用，见 ADR 0010）。"""
+        """「备份」分类：只维护新账户预填用的默认备份位置（ADR 0019）。"""
         body = tk.Frame(parent)
         body.pack(fill="both", expand=True, padx=8, pady=8)
         tk.Label(body, text=title, anchor="w",
@@ -2033,11 +2189,11 @@ class BackupApp:
         row.place(x=0, y=0)
         self._backup_root_row = row
         row_host.bind("<Configure>", self._fit_backup_root_row)
-        tk.Label(row, text="备份保存位置：").pack(side="left")
+        tk.Label(row, text="默认备份位置：").pack(side="left")
         self.backup_root_entry = tk.Entry(row, textvariable=self.backup_root_var)
         self.backup_root_entry.pack(side="left", fill="x", expand=True, padx=4)
-        # width=-1 贴内容（「浏览…」三字带省略号，正 width=4 固定槽实测裁掉尾字）
-        ttk.Button(row, text="浏览…", width=-1, command=self._on_browse_backup_root).pack(side="left")
+        ttk.Button(row, text="浏览…", width=-1,
+                   command=lambda: self._choose_backup_root(self.backup_root_var)).pack(side="left")
         self.backup_root_entry.bind("<Button-3>", self._on_entry_context)
         tk.Label(body, text=BACKUP_ROOT_HINT_TEXT, justify="left", anchor="w", foreground=EMPTY_HINT_FG,
                  wraplength=TIP_WRAP).pack(fill="x", pady=(8, 0))
@@ -2325,6 +2481,8 @@ class BackupApp:
         if state is None:
             state = {"snapshot": None,              # (server, user, password_dpapi) 静默拉清单当刻的值
                      "folder_rows": [], "open_keys": None,  # open_keys=None → 首次全部展开
+                     "size_scan_started": False, "size_scan_complete": False,
+                     "folder_preview_active": False,
                      "messages": [], "row_index": 0,
                      "server_total": 0, "pending_total": 0, "backed": 0,
                      "pending_bytes": 0, "done_bytes": 0, "speed": SpeedTracker(),
@@ -2332,7 +2490,7 @@ class BackupApp:
                      "progress": None, "result": None,
                      "run_phase": PHASE_IDLE,        # 账户独立备份阶段（见 ACTIVE_PHASES）
                      "phase_kind": PHASE_IDLE,       # 第二行阶段：download/backoff 等，不只四种运行态
-                     "result_at": None,             # 终态时刻（monotonic）：冷却窗与绿勾 TTL 共用
+                     "result_at": None,             # 终态时刻（monotonic）：防止旧定时回调清掉新图标
                      "icon_job": None}              # 终态图标的自动清除 after 句柄
             self._states[account_id] = state
         return state
@@ -2420,13 +2578,20 @@ class BackupApp:
                 self._show_folder_hint(account_id, FOLDER_LOAD_INCOMPLETE_HINT)
             return
         self._loading_folder_ids.add(account_id)
+        self._folder_list_loading_ids.add(account_id)
+        preview_stop_event = threading.Event()
+        self._folder_preview_stop_events[account_id] = preview_stop_event
+        self._folder_preview_ignored_ids.discard(account_id)
         if interactive:
             self._interactive_folder_loads.add(account_id)
         else:
             self._interactive_folder_loads.discard(account_id)
         threading.Thread(target=self._folder_worker,
-                         args=(account_id, v, self._account_snapshot(account)), daemon=True).start()
+                         args=(account_id, v, self._account_snapshot(account), preview_stop_event),
+                         daemon=True).start()
         self._sync_folder_loading_view()   # 加载态立即显示（Q3）：可见账户才盖动画层
+        if account_id == self._selected_account_id:
+            self._update_start_state()
 
     def _on_refresh_folders(self) -> None:
         """手动刷新（邮箱文件夹工具栏的 ⟳）：丢掉快照强制重拉，密码类失败照旧弹补录。
@@ -2454,21 +2619,27 @@ class BackupApp:
         """加载层的收放：盖在树区上方（Q2 的「整体替换」观感），收掉即恢复树与提示的原样。"""
         self.folder_loading.grid_remove()
         if show:
-            self.folder_loading.grid(row=1, column=0, columnspan=2, sticky="nsew")
+            self.folder_loading.grid(row=2, column=0, columnspan=2, sticky="nsew")
             self.folder_loading.tkraise()
 
     def _start_folder_loading(self) -> None:
-        """文件夹加载动画的帧链入口（防重复进入：旧 job 不取消会留下第二条帧链）。"""
+        """文件夹请求与大小预览共用的帧链入口，避免重复启动动画。"""
         if self._folder_loading_job is None:
             self._folder_loading_tick(0)
 
     def _folder_loading_tick(self, index: int) -> None:
-        """画第 index 帧；可见账户仍在拉取就排下一帧，否则收链（帧推进单独成方法，测试可直接驱动）。"""
-        if self._selected_account_id not in self._loading_folder_ids:
+        """推进清单加载或云端大小预览的 spinner；不再忙碌时收链。"""
+        account_id = self._selected_account_id
+        state = self._visible_state()
+        frame = SPINNER_FRAMES[index % len(SPINNER_FRAMES)]
+        if account_id in self._folder_list_loading_ids:
+            self.folder_loading_label.configure(text=f"{frame} {FOLDER_LOADING_TEXT}")
+        elif state is not None and state.get("folder_preview_active"):
+            text = f"云端大小：{frame}"
+            self.folder_size_summary_var.set(text)
+        else:
             self._folder_loading_job = None
             return
-        self.folder_loading_label.configure(
-            text=f"{SPINNER_FRAMES[index % len(SPINNER_FRAMES)]} {FOLDER_LOADING_TEXT}")
         self._folder_loading_job = self.root.after(SPINNER_INTERVAL_MS, self._folder_loading_tick, index + 1)
 
     def _stop_folder_loading(self) -> None:
@@ -2477,19 +2648,22 @@ class BackupApp:
             self._folder_loading_job = None
 
     def _sync_folder_loading_view(self) -> None:
-        """加载态的唯一裁决点（Q8）：可见账户在拉清单就盖动画层并禁 ⟳，否则收掉恢复。
+        """只在文件夹清单尚未到达时遮挡树；之后大小预览在后台静默进行。
 
         Note:
             只跟随当前选中账户：别的账户在后台加载/完成都不打断眼前的树（切账户经
-            `_render_account_detail` 回到这里换视图）。⟳ 的禁用只管加载态；运行中的
-            配置锁由 `_set_config_enabled` 负责，两者不抢同一个 state。
+            `_render_account_detail` 回到这里换视图）。刷新按钮在整个 worker 结束前禁用，
+            但文件夹清单到达后树与开始备份按钮立即可用。
         """
-        loading = (self._selected_account_id is not None
-                   and self._selected_account_id in self._loading_folder_ids)
+        account_id = self._selected_account_id
+        state = self._visible_state()
+        loading = account_id is not None and account_id in self._folder_list_loading_ids
+        worker_active = account_id is not None and account_id in self._loading_folder_ids
+        previewing = state is not None and bool(state.get("folder_preview_active"))
         self._show_folder_loading(loading)
         if not self._visible_account_active():
-            self.reload_btn.configure(state="disabled" if loading else "normal")
-        if loading:
+            self.reload_btn.configure(state="disabled" if worker_active else "normal")
+        if loading or previewing:
             self._start_folder_loading()
         else:
             self._stop_folder_loading()
@@ -2533,45 +2707,108 @@ class BackupApp:
                            basedir=basedir, icloud=False, quiet=False, user=v["user"], server=v["server"],
                            password=v["password"], timeout=60, port=v["port"], eml_dir=eml_dir)
 
-    def _folder_worker(self, account_id: str, v: dict, snapshot: tuple[str, str, str]) -> None:
-        """静默拉文件夹清单的线程入口：登录并 LIST，结果经事件队列回主线程。"""
+    def _folder_worker(self, account_id: str, v: dict, snapshot: tuple[str, str, str],
+                       preview_stop_event: threading.Event | None = None) -> None:
+        """先发布文件夹清单，再后台预览云端大小；停止信号只影响大小预览。"""
         log = logging.getLogger("imapbackup")
         cfg = self._core_config(v)
+        server = None
         try:
             server = core.connect_and_login(cfg, log)
             try:
                 names = core.get_names(server, False, True, quiet=False, log=log)
+            except SystemExit as e:
+                self.events.put(("folder_load_failed", (account_id, str(e))))
+                return
+            except Exception as e:
+                log.exception("拉取文件夹清单失败")
+                self.events.put(("folder_load_failed", (account_id, f"{type(e).__name__}: {e}")))
+                return
+
+            self.events.put(("folders_loaded", (account_id, names, snapshot, True)))
+            reconnect_stats = core.ReconnectStats()
+
+            def reconnect():
+                return core.connect_for_reconnect(cfg, log)
+
+            try:
+                for foldername, _filename, _eml_relpath, display in names:
+                    if preview_stop_event is not None and preview_stop_event.is_set():
+                        break
+                    self.events.put(("folder_preview_size", account_id, foldername, "scanning", None))
+
+                    def scan(conn, folder=foldername, shown=display):
+                        return core.scan_folder(conn, folder, True, False, log, display=shown)
+
+                    try:
+                        result, server = core.run_with_reconnect(
+                            server, reconnect, scan,
+                            should_stop=(preview_stop_event.is_set if preview_stop_event is not None else None),
+                            log=log, stats=reconnect_stats)
+                    except core.ReconnectStopped:
+                        break
+                    except core.SkipFolderException as e:
+                        log.warning("%s：云端大小扫描失败（%s）", display, e)
+                        self.events.put(("folder_preview_size", account_id, foldername, "unknown", None))
+                        continue
+                    except Exception:
+                        log.exception("%s：云端大小扫描失败", display)
+                        self.events.put(("folder_preview_size", account_id, foldername, "unknown", None))
+                        break
+                    if preview_stop_event is not None and preview_stop_event.is_set():
+                        break
+                    size_bytes = sum(size for _, size in result.messages.values())
+                    self.events.put(("folder_preview_size", account_id, foldername, "known", size_bytes))
             finally:
-                with contextlib.suppress(Exception):
-                    server.logout()
-            self.events.put(("folders_loaded", (account_id, names, snapshot)))
+                self.events.put(("folder_preview_done", account_id))
         except SystemExit as e:
             self.events.put(("folder_load_failed", (account_id, str(e))))
         except Exception as e:
             log.exception("拉取文件夹清单失败")
             self.events.put(("folder_load_failed", (account_id, f"{type(e).__name__}: {e}")))
+        finally:
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    server.logout()
 
-    def _on_folders_loaded(self, account_id: str, names: list[tuple], snapshot: tuple[str, str, str]) -> None:
-        """静默拉到清单：为该账户建文件夹行、记下快照，可见时才动界面。"""
-        self._loading_folder_ids.discard(account_id)
+    def _on_folders_loaded(self, account_id: str, names: list[tuple], snapshot: tuple[str, str, str],
+                           preview_sizes: bool = False) -> None:
+        """清单到达即显示；若后台仍预览大小，保留 worker 去重并允许立即开始备份。"""
+        self._folder_list_loading_ids.discard(account_id)
+        if not preview_sizes:
+            self._loading_folder_ids.discard(account_id)
+            self._folder_preview_stop_events.pop(account_id, None)
         self._interactive_folder_loads.discard(account_id)
         account = self._find_account(account_id)
         if account is None:
+            self._sync_folder_loading_view()
             return
         state = self._state(account_id)
         if account_id == self._selected_account_id:
             self._sync_visible_folder_choices()  # 重建前先把界面上的勾选收回账户，重建不丢改动
         self._fill_folder_rows(state, account, names)
+        state["size_scan_started"] = False
+        state["size_scan_complete"] = False
+        state["folder_preview_active"] = preview_sizes
         state["snapshot"] = snapshot
         self.log.info("账户 %s：已加载 %d 个邮箱文件夹", account_display(account), len(names))
         if account_id == self._selected_account_id:
             self._render_folder_tree(state)
             self._update_start_state()
-        self._sync_folder_loading_view()   # 收动画层；后台账户完成不打断可见账户的显示（Q8）
+        self._sync_folder_loading_view()   # 清单到达即收动画层，后台尺寸扫描不再挡树或开始按钮
 
     def _on_folder_load_failed(self, account_id: str, message: str) -> None:
         """静默拉清单失败：写日志 + 文件夹区提示可刷新重试；密码类失败仅交互式拉取才弹补录窗。"""
         self._loading_folder_ids.discard(account_id)
+        self._folder_list_loading_ids.discard(account_id)
+        state = self._states.get(account_id)
+        if state is not None:
+            state["folder_preview_active"] = False
+            self._refresh_folder_size_summary(state)
+        stop_event = self._folder_preview_stop_events.pop(account_id, None)
+        if stop_event is not None:
+            stop_event.set()
+        self._folder_preview_ignored_ids.discard(account_id)
         interactive = account_id in self._interactive_folder_loads
         self._interactive_folder_loads.discard(account_id)
         account = self._find_account(account_id)
@@ -2580,6 +2817,8 @@ class BackupApp:
         reason = message if len(message) <= FOLDER_FAIL_REASON_MAX else message[:FOLDER_FAIL_REASON_MAX] + ELLIPSIS
         self._show_folder_hint(account_id, FOLDER_LOAD_FAIL_HINT.format(reason=reason))
         self._sync_folder_loading_view()   # 失败即退出加载态（Q4），旧树/提示恢复显示
+        if account_id == self._selected_account_id:
+            self._update_start_state()
         if _is_auth_failure(message) and interactive:
             self._maybe_prompt_folder_password(account_id)
 
@@ -2595,6 +2834,8 @@ class BackupApp:
                          "eml_relpath": eml_relpath, "display": display, "path": path,
                          "label": last_folder_segment(display, path),
                          "var": tk.BooleanVar(value=foldername in checked),
+                         "size_status": None, "size_bytes": None,
+                         "pending_size_status": None, "pending_size_bytes": None,
                          "check_btn": None})
         state["folder_rows"] = sorted(rows, key=lambda r: r["path"])
 
@@ -2633,6 +2874,7 @@ class BackupApp:
         if self.folder_rows:
             state["open_keys"] = {key for key, node in self._folder_nodes.items() if node["open"]}
         self._render_folder_checks()
+        self._refresh_folder_size_summary(state)
         self._wheel_accum = 0   # 换了棵树，上一棵树没攒满一格的滚轮余量作废
         # 空树不会触发 folder_inner 的 <Configure>（只有增长触发），请求高度也不会自行重算，
         # 范围与行距在这里显式归零——不然上一棵树的区域和单位会留在没内容的树上
@@ -2666,7 +2908,9 @@ class BackupApp:
         node["frame"] = frame
 
         row = tk.Frame(frame)
-        row.pack(anchor="w")
+        row.pack(fill="x")
+        node["size_label"] = tk.Label(row, anchor="e")
+        node["size_label"].pack(side="right", padx=(CARD_PAD, 0))
         node["prefix_label"] = None
         if len(key) == 1:
             # 一级行：不画 ├/└ 层级符号（用户选定），复选框直接贴树区左缘的 CARD_PAD 标准内边距，
@@ -2712,6 +2956,7 @@ class BackupApp:
             for r in rows:
                 self.folder_rows.append(r)
                 r["check_btn"] = name_label
+        self._render_folder_node_size(node)
 
         node["kids"] = tk.Frame(frame)
         self._pack_kids(node)
@@ -2797,7 +3042,8 @@ class BackupApp:
                 glyph = CHECK_OFF
             # 全文带勾选符（气泡与「没截断」判定都按这一份比），显示文本按树区宽截断
             node["text_full"] = f"{glyph} {node['label']}"
-            self._fit_folder_names_for(node)
+            self._render_folder_node_size(node)
+        self._refresh_folder_size_summary()
 
     def _fit_folder_names_for(self, node: dict) -> None:
         """单个节点的名称截断（_fit_folder_names 的逐节点口径，重建与勾选翻转共用）。"""
@@ -2811,14 +3057,177 @@ class BackupApp:
             node["text_shown"] = node["text_full"]
             return
         glyph_w = self._text_font().measure(CHECK_ON + " ")
+        size_label = node.get("size_label")
+        size_w = (size_label.winfo_reqwidth() + CARD_PAD
+                  if size_label is not None and size_label.cget("text") else 0)
         if len(key) == 1:
-            # 一级行没有前置槽：只扣勾选符与右留白；展开箭头跟在名称后时再扣它那一截
+            # 一级行没有前置槽：扣勾选符、右留白和大小标签；展开箭头跟在名称后时再扣它那一截
             arrow = node.get("arrow")
             trailing_w = (arrow.winfo_reqwidth() + 4) if arrow is not None else 0
-            budget = canvas_w - glyph_w - 12 - trailing_w
+            budget = canvas_w - glyph_w - 12 - trailing_w - size_w
         else:
-            budget = canvas_w - TREE_INDENT_W * (len(key) - 1) - ARROW_SLOT_W - glyph_w - 12
+            budget = (canvas_w - TREE_INDENT_W * (len(key) - 1) - ARROW_SLOT_W
+                      - glyph_w - 12 - size_w)
         self._fit_name_label(label, node, max(int(budget), 40))
+
+    def _render_folder_node_size(self, node: dict) -> None:
+        """显示该文件夹行的估算大小；同一路径的多个邮箱文件夹必须共同完整才显示合计。"""
+        selected = [row for row in node["rows"] if row["var"].get()]
+        rows = selected or [row for row in node["rows"] if row.get("size_status") is not None]
+        statuses = [row.get("size_status") for row in rows]
+        if not rows or all(status is None for status in statuses):
+            text = ""
+        elif "scanning" in statuses or ("known" in statuses and None in statuses):
+            text = "统计中…"
+        elif "unknown" in statuses or any(status is None for status in statuses):
+            text = "大小未知"
+        else:
+            size_bytes = sum(int(row["size_bytes"]) for row in rows)
+            text = f"约 {core.pretty_byte_count(size_bytes)}"
+        node["size_label"].configure(text=text)
+        self._fit_folder_names_for(node)
+
+    def _folder_size_summary_text(self, state: dict) -> str:
+        """汇总已勾选文件夹的云端大小与可用时的待备份大小。"""
+        rows = [row for row in state["folder_rows"] if row["var"].get()]
+        if not state["folder_rows"] or not state.get("size_scan_started"):
+            return ""
+        if not rows:
+            return "未选择邮箱文件夹"
+        statuses = [row.get("size_status") for row in rows]
+        if "scanning" in statuses or (not state.get("size_scan_complete") and None in statuses):
+            return FOLDER_SIZE_SCANNING_TEXT
+        known_rows = [row for row in rows if row.get("size_status") == "known"]
+        incomplete = len(known_rows) != len(rows)
+        if known_rows:
+            remote = f"已选云端约 {core.pretty_byte_count(sum(int(row['size_bytes']) for row in known_rows))}"
+            if incomplete:
+                remote += "（统计不完整）"
+        else:
+            remote = "云端大小未知（统计不完整）"
+
+        pending_statuses = [row.get("pending_size_status") for row in rows]
+        pending_rows = [row for row in rows if row.get("pending_size_status") == "known"]
+        if "scanning" in pending_statuses:
+            pending = "待备份：统计中…"
+        elif "unknown" in pending_statuses:
+            if pending_rows:
+                pending_bytes = sum(int(row["pending_size_bytes"]) for row in pending_rows)
+                pending = f"待备份约 {core.pretty_byte_count(pending_bytes)}（统计不完整）"
+            else:
+                pending = "待备份未知（统计不完整）"
+        elif pending_rows and len(pending_rows) == len(rows):
+            pending_bytes = sum(int(row["pending_size_bytes"]) for row in pending_rows)
+            pending = f"待备份约 {core.pretty_byte_count(pending_bytes)}"
+        else:
+            pending = "待备份：开始后统计"
+        return f"{remote}；{pending}"
+
+    def _refresh_folder_size_summary(self, state: dict | None = None) -> None:
+        """按当前选中账户的状态显示大小汇总。"""
+        if state is None:
+            state = self._visible_state()
+        if state is None:
+            self.folder_size_summary_var.set("")
+        elif self._selected_account_id is not None and state is self._states.get(self._selected_account_id):
+            text = FOLDER_SIZE_LOADING_TEXT if state.get("folder_preview_active") else self._folder_size_summary_text(state)
+            self.folder_size_summary_var.set(text)
+
+    def _clear_pending_size_estimates(self, state: dict) -> None:
+        """配置改变后丢弃依赖输出格式与备份位置的旧待备份估算。"""
+        for row in state["folder_rows"]:
+            row["pending_size_status"] = None
+            row["pending_size_bytes"] = None
+        self._refresh_folder_size_summary(state)
+
+    def _on_folder_preview_size(self, account_id: str, foldername: str, status: str,
+                                size_bytes: int | None) -> None:
+        """更新后台云端大小预览，只重画当前选中账户的对应行。"""
+        state = self._states.get(account_id)
+        if (state is None or account_id in self._folder_preview_ignored_ids
+                or status not in {"scanning", "known", "unknown"}):
+            return
+        if status == "known" and (type(size_bytes) is not int or size_bytes < 0):
+            status = "unknown"
+        for row in state["folder_rows"]:
+            if row["foldername"] != foldername:
+                continue
+            row["size_status"] = status
+            row["size_bytes"] = size_bytes if status == "known" else None
+            if account_id == self._selected_account_id:
+                node = self._folder_nodes.get(row["path"])
+                if node is not None:
+                    self._render_folder_node_size(node)
+
+    def _on_folder_preview_done(self, account_id: str) -> None:
+        """收束后台云端大小预览；备份已开始时不覆盖其扫描状态。"""
+        state = self._states.get(account_id)
+        ignored = account_id in self._folder_preview_ignored_ids
+        self._folder_preview_ignored_ids.discard(account_id)
+        if state is not None:
+            state["folder_preview_active"] = False
+            if not ignored:
+                state["size_scan_started"] = True
+                state["size_scan_complete"] = True
+                for row in state["folder_rows"]:
+                    if row.get("size_status") in {None, "scanning"}:
+                        row["size_status"] = "unknown"
+            if account_id == self._selected_account_id:
+                for node in self._folder_nodes.values():
+                    self._render_folder_node_size(node)
+            self._refresh_folder_size_summary(state)
+        self._loading_folder_ids.discard(account_id)
+        self._folder_list_loading_ids.discard(account_id)
+        self._folder_preview_stop_events.pop(account_id, None)
+        self._sync_folder_loading_view()
+        if account_id == self._selected_account_id:
+            self._update_start_state()
+
+    def _on_folder_size(self, account_id: str, foldername: str, status: str,
+                        size_bytes: int | None, pending_size_bytes: int | None) -> None:
+        """应用备份扫描对单个已选文件夹的云端与待备份大小。"""
+        state = self._states.get(account_id)
+        if state is None or status not in {"scanning", "known", "unknown"}:
+            return
+        if status == "known" and (type(size_bytes) is not int or size_bytes < 0
+                                  or type(pending_size_bytes) is not int or pending_size_bytes < 0):
+            status = "unknown"
+        matched = False
+        for row in state["folder_rows"]:
+            if row["foldername"] != foldername:
+                continue
+            matched = True
+            row["size_status"] = status
+            row["size_bytes"] = size_bytes if status == "known" else None
+            row["pending_size_status"] = status
+            row["pending_size_bytes"] = pending_size_bytes if status == "known" else None
+        if not matched:
+            return
+        state["size_scan_started"] = True
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                if any(row["foldername"] == foldername for row in node["rows"]):
+                    self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
+
+    def _on_folder_sizes_done(self, account_id: str) -> None:
+        """收束备份首遍扫描；未完成或失败的已选文件夹保持未知，不显示为 0。"""
+        state = self._states.get(account_id)
+        if state is None:
+            return
+        state["size_scan_started"] = True
+        state["size_scan_complete"] = True
+        for row in state["folder_rows"]:
+            if not row["var"].get():
+                continue
+            if row.get("size_status") in {None, "scanning"}:
+                row["size_status"] = "unknown"
+            if row.get("pending_size_status") in {None, "scanning"}:
+                row["pending_size_status"] = "unknown"
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
 
     def _on_folder_inner_configure(self, _event=None) -> None:
         """树区内容重排后（首次铺满、加载完文件夹、窗口缩放）同步滚动范围与行距。"""
@@ -3051,7 +3460,7 @@ class BackupApp:
         self._checked_accounts = {account_id for account_id, row in self._account_rows.items()
                                   if row["var"].get()}
         for account_id in previous - self._checked_accounts:
-            # 脱钩＝撤掉备份意愿：空闲账户的终态图标/冷却立即清掉（活动账户跑完也不再挂终态图标）
+            # 脱钩＝撤掉备份意愿：空闲账户的终态图标立即清掉（活动账户跑完也不再挂终态图标）
             state = self._states.get(account_id)
             if state is not None and state["run_phase"] == PHASE_IDLE and state["result"] is not None:
                 self._cancel_result_icon_job(state)
@@ -3109,6 +3518,7 @@ class BackupApp:
             self.folder_canvas.yview_moveto(0)
             self.folder_ph.configure(text=FOLDER_PLACEHOLDER_TEXT)
             self._toggle_hint(self.folder_ph, True)
+            self.folder_size_summary_var.set("")
             self._render_messages(None)
             self.server_total = self.pending_total = self.backed_count = 0
             self.progress.configure(maximum=1, value=0)
@@ -3138,26 +3548,33 @@ class BackupApp:
         """只读信息卡：账户缺失时全部显示占位符；密码不在卡片上（只在设置页账户表单维护）。"""
         if account is None:
             values = {"user": CARD_EMPTY_TEXT, "server": CARD_EMPTY_TEXT, "ssl": False,
-                      "port": CARD_EMPTY_TEXT}
+                      "port": CARD_EMPTY_TEXT, "root": CARD_EMPTY_TEXT}
         else:
             values = {"user": account.get("user") or CARD_EMPTY_TEXT,
                       "server": account.get("server") or CARD_EMPTY_TEXT,
                       "ssl": bool(account.get("ssl", DEFAULT_ACCOUNT_SSL)),
-                      "port": str(account.get("port") or CARD_EMPTY_TEXT)}
+                      "port": str(account.get("port") or CARD_EMPTY_TEXT),
+                      "root": account.get("backup_root") or CARD_EMPTY_TEXT}
         self._set_card_value("user", values["user"])
         self._set_card_value("server", values["server"])
         self._style_ssl_chip(self._card_labels["ssl"], values["ssl"])
         self._card_labels["port"].configure(text=values["port"])
-        self._render_backup_root()
+        self._set_card_value("root", values["root"])
+        previous_text = ""
+        if account and account.get("check_previous_root") and account.get("previous_backup_root"):
+            previous_text = (f"旧备份根目录（只读参与判重，包含账号文件夹的上一层）："
+                             f"{account['previous_backup_root']}")
+        self.card_previous_label.configure(text=previous_text)
+        if previous_text:
+            self.card_previous_label.grid()
+        else:
+            self.card_previous_label.grid_remove()
+        self._fit_card_values()
 
     def _set_card_value(self, key: str, text: str) -> None:
         """写入卡片某值的全文，再按当前卡宽截断（悬停看全文，见 _fit_card_values）。"""
         self._card_full[key] = text
         self._card_vars[key].set(text)
-
-    def _render_backup_root(self) -> None:
-        self._set_card_value("root", self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
-        self._fit_card_values()
 
     def _render_messages(self, state: dict | None) -> None:
         """把账户的邮件行重画进邮件列表（切换账户时的一次性重绘）。"""
@@ -3240,6 +3657,9 @@ class BackupApp:
         self._style_ssl_chip(self._acct_ssl_chip, self._acct_ssl_var.get())
         self._acct_port_var.set(str(account.get("port", DEFAULT_ACCOUNT_PORT)))
         self._acct_password_var.set(PASSWORD_MASK_TEXT if account.get("password_dpapi") else "")
+        self._acct_backup_root_var.set(account.get("backup_root", ""))
+        self._acct_check_previous_var.set(bool(account.get("check_previous_root", False)))
+        self._acct_previous_root_var.set(account.get("previous_backup_root", ""))
 
     def _clear_account_form(self) -> None:
         self._acct_name_var.set("")
@@ -3249,6 +3669,9 @@ class BackupApp:
         self._style_ssl_chip(self._acct_ssl_chip, self._acct_ssl_var.get())
         self._acct_port_var.set(DEFAULT_ACCOUNT_PORT)
         self._acct_password_var.set("")
+        self._acct_backup_root_var.set("")
+        self._acct_check_previous_var.set(False)
+        self._acct_previous_root_var.set("")
 
     def _on_acct_password_key(self, event) -> None:
         """掩码保护（键盘）：会改文本的按键先清掉掩码，再让按键落进空框。
@@ -3299,6 +3722,9 @@ class BackupApp:
         ssl_var = tk.BooleanVar(value=DEFAULT_ACCOUNT_SSL)
         port_var = tk.StringVar(value=DEFAULT_ACCOUNT_PORT)
         password_var = tk.StringVar()
+        backup_root_var = tk.StringVar(value=self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)
+        check_previous_var = tk.BooleanVar(value=False)
+        previous_root_var = tk.StringVar()
         body = tk.Frame(dialog)
         body.pack(fill="both", expand=True, padx=14, pady=12)
         form = tk.Frame(body)
@@ -3329,6 +3755,24 @@ class BackupApp:
         password_entry = tk.Entry(form, textvariable=password_var, show="*")
         password_entry.grid(row=4, column=1, columnspan=4, sticky="we", pady=3)
         entries.append(password_entry)
+        root_row = tk.Frame(form)
+        root_row.grid(row=5, column=1, sticky="we", pady=3)
+        entries.append(self._make_backup_root_row(
+            root_row, backup_root_var, lambda: backup_root_var.set(
+                self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT)))
+        tk.Checkbutton(form, text="检查旧备份位置（只读参与判重）", variable=check_previous_var,
+                       anchor="w").grid(row=6, column=1, sticky="w", pady=3)
+        previous_row = tk.Frame(form)
+        previous_row.grid(row=7, column=1, sticky="we", pady=3)
+        previous_entry, _previous_browse = self._make_previous_root_row(
+            previous_row, previous_root_var, check_previous_var,
+            lambda: self._choose_previous_root_var(previous_root_var))
+        entries.append(previous_entry)
+        previous_hint = tk.Label(form, text=PREVIOUS_BACKUP_ROOT_HINT, anchor="w", justify="left",
+                                 foreground=EMPTY_HINT_FG, wraplength=320)
+        previous_hint.grid(row=8, column=1, columnspan=4, sticky="we",
+                           padx=(0, 4), pady=(0, 3))
+        _wrap_label_to_width(previous_hint)
 
         # 按钮排（messagebox 口径）：整排居中（用户选定），状态文案贴保存按钮左侧 8px（Q13），
         # [保存/取消] 等宽（_make_equal_button_row）；与文案同排时包一层内容宽 group 整体居中
@@ -3357,7 +3801,10 @@ class BackupApp:
                                  foreground=STATUS_ERR_FG)
                 return
             fields = {"name": name_var.get().strip(), "user": user, "server": server,
-                      "ssl": bool(ssl_var.get()), "port": str(port)}
+                      "ssl": bool(ssl_var.get()), "port": str(port),
+                      "backup_root": backup_root_var.get().strip(),
+                      "check_previous_root": bool(check_previous_var.get()),
+                      "previous_backup_root": previous_root_var.get().strip()}
             password = password_var.get()
             cipher = _dpapi_encrypt(password) if password and sys.platform == "win32" else None
             if password and cipher is None:
@@ -3510,22 +3957,21 @@ class BackupApp:
         account["server"] = server
         account["ssl"] = bool(self._acct_ssl_var.get())
         account["port"] = str(port)
+        account["backup_root"] = self._acct_backup_root_var.get().strip()
+        account["check_previous_root"] = bool(self._acct_check_previous_var.get())
+        account["previous_backup_root"] = self._acct_previous_root_var.get().strip()
         self._refresh_account_list()
         self._refresh_edit_list(account["id"])
         if account["id"] == self._selected_account_id:
             self._render_card(account)
         self._save_column_config()
+        if state := self._states.get(account["id"]):
+            self._clear_pending_size_estimates(state)
         self._show_account_save_status(SAVE_STATUS_OK_TEXT, ok=True)   # 只报保存本身（Q6）
         self._maybe_load_folders(account["id"])   # 保存后静默补拉该账户的文件夹清单
         self.log.info("保存账户 %s（%s）", account_display(account), user)
 
     # --------------------------------------------------------- misc handlers
-
-    def _on_browse_backup_root(self) -> None:
-        initial = self.backup_root_var.get().strip() or str(Path.home())
-        chosen = filedialog.askdirectory(parent=self.root, title="选择备份保存位置", initialdir=initial)
-        if chosen:
-            self.backup_root_var.set(Path(chosen).as_posix())
 
     def _on_format_change(self) -> None:
         """格式复选框变更：写进当前账户（每账户独立），再重算开始按钮。"""
@@ -3533,6 +3979,8 @@ class BackupApp:
         if account is not None:
             account["mbox"] = bool(self.mbox_var.get())
             account["eml"] = bool(self.eml_var.get())
+            if state := self._states.get(account["id"]):
+                self._clear_pending_size_estimates(state)
         self._update_start_state()
 
     def _set_all_folders(self, value: bool) -> None:
@@ -3706,7 +4154,7 @@ class BackupApp:
         self._log_menu.add_command(label=MENU_COPY_ALL_LABEL, command=self._log_copy_all)
 
     def _read_ui_settings(self) -> dict:
-        """读界面设置，含 v1 → v2 迁移与逐节容错（ADR 0008/0010）。
+        """读界面设置，含 v1 → v2 → v3 迁移与逐节容错（ADR 0008/0010/0019）。
 
         Returns:
             统一形状的设置字典（version 恒为当前版本）；文件缺失、整体损坏时回退默认值。
@@ -3722,22 +4170,26 @@ class BackupApp:
             if (isinstance(raw, dict) and set(raw) == set(MAIL_COLUMNS)
                     and all(isinstance(raw[name], int) and not isinstance(raw[name], bool)
                             for name in MAIL_COLUMNS)):
-                return {"version": UI_SETTINGS_VERSION, "columns": raw}
+                return self._parse_settings_v3({"version": 2, "columns": raw})
             if not isinstance(raw, dict):
                 raise ValueError("unsupported UI settings format")
             version = raw.get("version")
             if version == 1:
-                self.log.info("界面设置为 v1 格式，迁移到 v%d", UI_SETTINGS_VERSION)
+                self.log.info("界面设置为 v1 格式，迁移到 v2")
                 raw = self._migrate_v1_settings(raw)
+                version = 2
+            if version == 2:
+                self.log.info("界面设置为 v2 格式，迁移到 v%d", UI_SETTINGS_VERSION)
+                raw = self._migrate_v2_settings(raw)
                 version = UI_SETTINGS_VERSION
             if version != UI_SETTINGS_VERSION:
                 raise ValueError("unsupported UI settings format")
-            return self._parse_settings_v2(raw)
+            return self._parse_settings_v3(raw)
         except FileNotFoundError:
-            return {"version": UI_SETTINGS_VERSION}
+            return self._parse_settings_v3({})
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.log.warning("忽略无效的界面设置 %s: %s", COLUMN_CONFIG_PATH, exc)
-            return {"version": UI_SETTINGS_VERSION}
+            return self._parse_settings_v3({})
 
     def _migrate_v1_settings(self, raw: dict) -> dict:
         """v1 → v2：旧 config 节（单账号）变成 accounts 单元素列表，outdir 变成 backup_root。
@@ -3747,7 +4199,7 @@ class BackupApp:
             只保留其余节——与「坏节丢弃」同一口径。
         """
         migrated = dict(raw)
-        migrated["version"] = UI_SETTINGS_VERSION
+        migrated["version"] = 2
         config = raw.get("config")
         accounts: list[dict] = []
         backup_root = None
@@ -3775,8 +4227,26 @@ class BackupApp:
         migrated.pop("config", None)
         return migrated
 
-    def _parse_settings_v2(self, raw: dict) -> dict:
-        """逐节校验 v2 设置：坏节丢弃、坏字段回落，不让一处坏数据拖垮整份设置。"""
+    def _migrate_v2_settings(self, raw: dict) -> dict:
+        """v2 → v3：旧全局路径复制给每个账户；只改设置，不触碰邮件文件。"""
+        migrated = dict(raw)
+        migrated["version"] = UI_SETTINGS_VERSION
+        legacy_root = raw.get("backup_root")
+        root = (legacy_root.strip() if isinstance(legacy_root, str) else "") or str(Path.home() / "邮箱备份")
+        accounts = raw.get("accounts")
+        if isinstance(accounts, list):
+            migrated_accounts = []
+            for item in accounts:
+                account = dict(item) if isinstance(item, dict) else item
+                if isinstance(account, dict):
+                    account["backup_root"] = root
+                migrated_accounts.append(account)
+            migrated["accounts"] = migrated_accounts
+        migrated.pop("backup_root", None)
+        return migrated
+
+    def _parse_settings_v3(self, raw: dict) -> dict:
+        """逐节校验 v3 设置：坏字段独立降级，账户路径损坏时留空并警告。"""
         columns = raw.get("columns")
         if columns is not None and not isinstance(columns, dict):
             raise ValueError("invalid columns section")
@@ -3794,17 +4264,22 @@ class BackupApp:
                     if account is None:
                         self.log.warning("跳过无效的账户记录 %s", COLUMN_CONFIG_PATH)
                     else:
+                        if not account["backup_root"]:
+                            self.log.warning("账户 %s 的当前备份位置缺失或损坏", account["id"])
                         accounts.append(account)
-        backup_root = raw.get("backup_root")
-        if backup_root is not None and not (isinstance(backup_root, str) and backup_root.strip()):
-            self.log.warning("忽略无效的备份保存位置 %s", COLUMN_CONFIG_PATH)
-            backup_root = None
+        default_root = raw.get("default_backup_root")
+        if not (isinstance(default_root, str) and default_root.strip()):
+            if default_root is not None:
+                self.log.warning("忽略无效的默认备份位置 %s", COLUMN_CONFIG_PATH)
+            default_root = DEFAULT_BACKUP_ROOT
+        else:
+            default_root = default_root.strip()
         selected = raw.get("selected_account")
         if selected not in {account["id"] for account in accounts}:
             selected = accounts[0]["id"] if accounts else None
         return {"version": UI_SETTINGS_VERSION, "columns": columns, "window": raw.get("window"),
                 CLOSE_ACTION_KEY: parse_close_action(action), "accounts": accounts,
-                "backup_root": backup_root, "selected_account": selected,
+                "default_backup_root": default_root, "selected_account": selected,
                 BACKUP_SIDEBAR_WIDTH_KEY: parse_sidebar_width(raw.get(BACKUP_SIDEBAR_WIDTH_KEY)),
                 SETTINGS_SIDEBAR_WIDTH_KEY: parse_sidebar_width(raw.get(SETTINGS_SIDEBAR_WIDTH_KEY)),
                 ACCOUNT_LIST_WIDTH_KEY: parse_sidebar_width(raw.get(ACCOUNT_LIST_WIDTH_KEY))}
@@ -3895,7 +4370,8 @@ class BackupApp:
         # 关闭行为偏好只由设置页/关闭对话框改内存，落盘统一走这里（ADR 0008 的单一写入路径）
         self._ui_settings[CLOSE_ACTION_KEY] = self._close_action()
         self._ui_settings["accounts"] = [account_record(account) for account in self.accounts]
-        self._ui_settings["backup_root"] = self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT
+        self._ui_settings["default_backup_root"] = self.backup_root_var.get().strip() or DEFAULT_BACKUP_ROOT
+        self._ui_settings.pop("backup_root", None)
         self._ui_settings["selected_account"] = self._selected_account_id
         self._ui_settings[BACKUP_SIDEBAR_WIDTH_KEY] = self._backup_sidebar_width
         self._ui_settings[SETTINGS_SIDEBAR_WIDTH_KEY] = self._settings_sidebar_width
@@ -4178,6 +4654,7 @@ class BackupApp:
             self.stop_btn.configure(state="disabled", image=self.blank_icon)
         else:
             ok = (state is not None
+                  and self._selected_account_id not in self._folder_list_loading_ids
                   and any(r["var"].get() for r in self.folder_rows)
                   and (self.mbox_var.get() or self.eml_var.get()))
             self.start_btn.configure(state="normal" if ok else "disabled")
@@ -4293,7 +4770,7 @@ class BackupApp:
         self._fit_status()
 
     def _on_start(self) -> None:
-        """备份当前账户（右下入口）：校验后走连接预检。显式单账户命令绕过完成冷却（ADR 0012）。"""
+        """备份当前空闲账户（右下入口）：校验后走连接预检。"""
         if self._visible_account_active() or self._preflight_active():
             return
         account = self._find_account(self._selected_account_id)
@@ -4301,31 +4778,20 @@ class BackupApp:
             return
         if self._account_credentials(account) is None:
             return
-        if not self._backup_root_ready():
+        if not account.get("backup_root"):
+            messagebox.showwarning("信息不完整", "请先在设置页的「账户」里选择当前备份位置。", parent=self.root)
             return
         if not any(r["var"].get() for r in self.folder_rows):
             return
         self._sync_visible_folder_choices()
         self._begin_preflight([account["id"]])
 
-    def _in_done_cooldown(self, account: dict) -> bool:
-        """该账户是否处于完成冷却窗（完成/部分完成）：批量入口此时跳过它，单账户入口可绕过。"""
-        state = self._states.get(account["id"])
-        if state is None or state.get("result_at") is None:
-            return False
-        result = state["result"]
-        if not (isinstance(result, tuple) and result[0] in ("done", "partial")):
-            return False
-        return time.monotonic() - state["result_at"] < DONE_COOLDOWN_S
-
     def _on_start_selected(self) -> None:
-        """「备份所选」：跑勾着、空闲且不在完成冷却窗内的账户；活动账户照跑不受影响（ADR 0012）。"""
+        """「备份所选」：预检已勾选、空闲且配置完整的账户；活动账户照跑不受影响（ADR 0012）。"""
         if self._preflight_active():
             return
         if not self.accounts:
             messagebox.showwarning("信息不完整", "还没有账户，请先在设置页的「账户」里新增。", parent=self.root)
-            return
-        if not self._backup_root_ready():
             return
         chosen = [account for account in self.accounts if account["id"] in self._checked_accounts]
         if not chosen:
@@ -4333,27 +4799,19 @@ class BackupApp:
             return
         ready: list[dict] = []
         skipped: list[str] = []
-        cooling: list[str] = []
         for account in chosen:
             if self._is_account_active(account["id"]):
                 continue   # 已在备份：不受影响、不重入
-            if self._account_credentials(account, warn=False) is None:
+            if self._account_credentials(account, warn=False) is None or not account.get("backup_root"):
                 skipped.append(account_display(account))
-            elif self._in_done_cooldown(account):
-                cooling.append(account_display(account))
             else:
                 ready.append(account)
         if skipped:
             messagebox.showwarning("部分账户将跳过",
-                                   "以下账户信息不完整（缺邮箱地址、收件服务器或密码），本次不备份：\n"
+                                   "以下账户信息不完整（缺邮箱地址、收件服务器、密码或当前备份位置），本次不备份：\n"
                                    + "\n".join(skipped), parent=self.root)
         if not ready:
-            if cooling and not skipped:
-                messagebox.showwarning(
-                    COOLING_WARN_TITLE,
-                    COOLING_WARN_TEXT.format(cooldown=DONE_COOLDOWN_S, names="\n".join(cooling)),
-                    parent=self.root)
-            elif not skipped:
+            if not skipped:
                 # 勾着的账户都已在备份中：不弹打断框，按钮反馈在行图标与进度上
                 self.log.info("勾选的账户都已在备份中，无需重复启动")
             return
@@ -4623,28 +5081,33 @@ class BackupApp:
         win.wait_window()
         return result["value"]
 
-    def _backup_root_ready(self) -> bool:
-        if self.backup_root_var.get().strip():
-            return True
-        messagebox.showwarning("信息不完整", "请先在设置页的「备份」里选择备份保存位置。", parent=self.root)
-        return False
-
     def _launch_accounts(self, account_ids: list[str]) -> None:
         """预检通过后启动这些账户的备份（账户各自独立，可在已有活动账户时追加，ADR 0012）。
 
-        每账户复位自己的重跑基线、建独立停止信号并各起一条下载线程；活动集合从空变非空时
-        开一个新周期（汇总记账），随后追加的账户并入当前周期。
+        每账户复位自己的重跑基线、建独立停止信号并各起一条下载线程；路径取此刻的账户
+        快照，之后修改设置只影响下一轮。活动集合从空变非空时开一个新周期（汇总记账），
+        随后追加的账户并入当前周期。
         """
         account_ids = [aid for aid in account_ids if not self._is_account_active(aid)]
         if not account_ids:
             return
-        outdir = self.backup_root_var.get().strip()
         snapshots = self._account_snapshots(account_ids)
+        launchable: list[dict] = []
+        for snapshot in snapshots:
+            if snapshot.get("backup_root"):
+                launchable.append(snapshot)
+            else:
+                self.log.warning("账户 %s 缺少当前备份位置，未启动", snapshot["id"])
+                self.events.put(("account_failed", snapshot["id"], "未设置当前备份位置"))
+        snapshots = launchable
+        if not snapshots:
+            return
+        account_ids = [snapshot["id"] for snapshot in snapshots]
         if not self._has_active_accounts():
             self._cycle = {"t0": time.monotonic(), "backed": 0, "skipped": 0,
                            "fetch_failed": 0, "folder_failures": 0,
                            "failures": [], "stopped": False, "ids": set()}
-            self.log.info("开始备份运行：输出 %s", outdir)
+            self.log.info("开始备份运行：输出 %s", ", ".join(dict.fromkeys(s["backup_root"] for s in snapshots)))
             self._diag.end_run()    # 新一轮：丢弃上一轮的残留，换新 run ID
             self._diag.rotate()     # 每次运行开始时清一次过期诊断文件
         for account_id in account_ids:
@@ -4675,7 +5138,8 @@ class BackupApp:
             self._stop_events[account_id] = stop_event
             self.events.put(("account_begin", account_id))
             thread = threading.Thread(target=self._backup_account_thread,
-                                      args=(snapshot, outdir, self.events, log, stop_event), daemon=True)
+                                      args=(snapshot, snapshot["backup_root"], self.events, log, stop_event),
+                                      daemon=True)
             thread.start()
         self._on_active_set_changed()
 
@@ -4728,7 +5192,7 @@ class BackupApp:
         reconnect_stats = core.ReconnectStats()
         current_folder: str | None = None
         scan_remote_ms = 0.0
-        batch_log: deque[tuple[float, float]] = deque()   # (完成时刻, 取信耗时 ms)，只留最近一个窗口
+        fetch_log: deque[tuple[float, float]] = deque()   # (完成时刻, 单封取信耗时 ms)，只留最近一个窗口
         wanted = {name for name in account.get("folders", []) if isinstance(name, str) and name} or {"INBOX"}
         sizes: dict[str, int] = {}
 
@@ -4736,17 +5200,17 @@ class BackupApp:
             """把本账户当前统计换成一份新快照供主线程读取（诊断采样，规格 §5.9）。
 
             Note:
-                只在 worker 自己的检查点调用（阶段切换、每封写完、每批发出前、每批结束、收尾），此刻核心没在
+                只在 worker 自己的检查点调用（阶段切换、每封写完、每封发出前、每封取信结束、收尾），此刻核心没在
                 改这些计数，快照内部因此互相一致。
             """
-            cutoff = time.monotonic() - DIAG_BATCH_WINDOW_S
-            while batch_log and batch_log[0][0] < cutoff:
-                batch_log.popleft()
+            cutoff = time.monotonic() - DIAG_FETCH_WINDOW_S
+            while fetch_log and fetch_log[0][0] < cutoff:
+                fetch_log.popleft()
             self._publish_account_stats(account_id, AccountStats(
                 folder=current_folder, folder_failures=folder_failures, scan_remote_ms=scan_remote_ms,
-                progress=replace(progress, failures={}, unreported_failures=set()),
+                progress=replace(progress, failures={}, unreported_failures=set(), gave_up=set()),
                 index=replace(index_stats),
-                reconnect=replace(reconnect_stats), batches=tuple(batch_log)))
+                reconnect=replace(reconnect_stats), fetches=tuple(fetch_log)))
 
         publish()   # 先把上一轮的残留快照换掉
 
@@ -4762,11 +5226,19 @@ class BackupApp:
              "port": int(str(account.get("port", DEFAULT_ACCOUNT_PORT)).strip()),
              "mbox": bool(account.get("mbox", False)), "eml": bool(account.get("eml", True))}
         root_dir = Path(outdir)
+        root_dir.mkdir(parents=True, exist_ok=True)  # 不可访问/不可写的当前位置在此失败，不回退默认位置
         basedir = root_dir if v["mbox"] else None
         eml_root = root_dir if v["eml"] else None
+        previous_root = (account.get("previous_backup_root", "")
+                         if account.get("check_previous_root") else "")
+        previous_dir = Path(previous_root) if previous_root else None
+        if previous_dir is not None:
+            core.check_previous_root(previous_dir)  # 整个旧位置不可访问时连接前失败，绝不当作空目录
         cfg = self._core_config(v, basedir, eml_root)
         log.info("开始备份账户 %s（%s）：目标 %s（mbox=%s eml=%s）",
                  account_display(account), v["user"], outdir, v["mbox"], v["eml"])
+        if previous_dir is not None:
+            log.info("只读旧备份位置参与判重：%s", previous_dir)
         server = core.connect_and_login(cfg, log)
         account_dir = core.sanitize_segment(v["user"], core.EML_SEGMENT_MAX)
         # 每个账户线程用自己的连接（规格 §5.6.6）；打不开就整轮退回内容扫描
@@ -4821,14 +5293,12 @@ class BackupApp:
             label = mbox_relpath if basedir is not None else eml_rel
             eml_folder_dir = eml_root / eml_rel if eml_root is not None else None
             written: set[str] = set()
-            stall = core.BatchStall()
             download_text = f"备份 {display}（{len(plan.pending)} 封）"
             reported_failures = progress.fetch_failed
 
-            def report_batch(_stats) -> None:
+            def on_fetch(fetch_ms: float) -> None:
                 nonlocal reported_failures
-                if progress.last_batch is not None:
-                    batch_log.append((time.monotonic(), progress.last_batch.fetch_ms))
+                fetch_log.append((time.monotonic(), fetch_ms))
                 publish()
                 if progress.fetch_failed != reported_failures:
                     reported_failures = progress.fetch_failed
@@ -4836,22 +5306,25 @@ class BackupApp:
 
             def do_download(conn, messages, overwrite_now):
                 emit_phase("download", download_text, display)
+                # 旧位置已满足 mbox 时连空文件与索引 sink 都不创建；CLI 行为不受影响。
+                write_basedir = basedir
+                if basedir is not None and not any(mid not in plan.local_mbox for mid in messages):
+                    write_basedir = None
                 # abort() 会关掉 writer：每次重连尝试都用新的 writer
-                index_mbox = (scan_index.writer("mbox", basedir, account_dir, display, mbox_relpath,
+                index_mbox = (scan_index.writer("mbox", write_basedir, account_dir, display, mbox_relpath,
                                                 overwrite=overwrite_now)
-                              if scan_index is not None and basedir is not None else None)
+                              if scan_index is not None and write_basedir is not None else None)
                 index_eml = (scan_index.writer("eml", eml_root, account_dir, display, eml_rel,
                                                overwrite=overwrite_now)
                              if scan_index is not None and eml_root is not None else None)
                 core.download_messages(conn, label, messages, overwrite_now, True, False,
-                                       basedir, False, quiet=False, log=log,
+                                       write_basedir, False, quiet=False, log=log,
                                        eml_dir=eml_folder_dir, skip_mbox=plan.local_mbox,
                                        skip_eml=plan.local_eml, foldername=display,
                                        report=report, should_stop=stop_event.is_set,
-                                       written=written, progress=progress, stall=stall,
-                                       quota=self._fetch_quota,
-                                       on_batch=report_batch,
-                                       on_batch_start=lambda _inflight: publish(),
+                                       written=written, progress=progress,
+                                       on_fetch=on_fetch,
+                                       on_fetch_start=lambda _inflight: publish(),
                                        index_mbox=index_mbox, index_eml=index_eml)
 
             def rescan(conn):
@@ -4862,6 +5335,9 @@ class BackupApp:
                 completed_bytes = sum(size for msg_id, (_, size) in plan.pending.items() if msg_id in written)
                 plan.scan, plan.pending = scan, pending
                 sizes = {msg_id: size for msg_id, (_, size) in pending.items()}
+                server_size = sum(size for _, size in scan.messages.values())
+                pending_size = sum(size for _, size in pending.values())
+                eq.put(("folder_size", account_id, foldername, "known", server_size, pending_size))
                 server_total, pending_total, pending_bytes = totals()
                 eq.put(("totals", account_id, server_total, pending_total,
                         pending_bytes + completed_bytes))
@@ -4890,6 +5366,7 @@ class BackupApp:
                 if stop_event.is_set():
                     break
                 foldername, filename, eml_relpath, display = n
+                eq.put(("folder_size", account_id, foldername, "scanning", None, None))
 
                 def scan_attempt(conn, folder=foldername, shown=display, ordinal=i):
                     emit_phase("scanning", f"扫描 {ordinal}/{len(selected)}：{shown}", shown)
@@ -4903,16 +5380,29 @@ class BackupApp:
                     break
                 except core.SkipFolderException as e:
                     folder_failures += 1
+                    eq.put(("folder_size", account_id, foldername, "unknown", None, None))
                     self.log.warning("%s：文件夹失败（%s）", display, e)
                     continue
                 # 两种格式各自判重：任一已选格式缺这封就算待备份，写盘时只补缺的那一份。
                 mbox_relpath = f"{account_dir}/{filename}"
                 eml_rel = f"{account_dir}/{eml_relpath}"
-                local_mbox, local_eml = core.local_snapshots(
-                    scan_index, basedir, eml_root, account_dir, display, mbox_relpath, eml_rel,
-                    overwrite=False, nospinner=True, quiet=False, log=log)
+                try:
+                    local_mbox, local_eml = core.local_snapshots(
+                        scan_index, basedir, eml_root, account_dir, display, mbox_relpath, eml_rel,
+                        overwrite=False, nospinner=True, quiet=False, log=log,
+                        previous_basedir=previous_dir if basedir is not None else None,
+                        previous_eml_root=previous_dir if eml_root is not None else None)
+                except OSError as e:
+                    folder_failures += 1
+                    eq.put(("folder_size", account_id, foldername, "unknown", None, None))
+                    log.warning("%s：旧备份位置读取失败（%s）", display, e)
+                    continue
                 new = core.pending_messages(scan.messages, local_mbox, local_eml)
+                server_size = sum(size for _, size in scan.messages.values())
+                pending_size = sum(size for _, size in new.values())
+                eq.put(("folder_size", account_id, foldername, "known", server_size, pending_size))
                 plans.append(_FolderPlan(n, scan, local_mbox, local_eml, new))
+            eq.put(("folder_sizes_done", account_id))
             server_total, pending_total, pending_bytes = totals()
             eq.put(("totals", account_id, server_total, pending_total, pending_bytes))
 
@@ -4933,10 +5423,12 @@ class BackupApp:
                         break
                     except core.SkipFolderException as e:
                         folder_failures += 1
+                        eq.put(("folder_size", account_id, plan.name[0], "unknown", None, None))
                         self.log.warning("%s：文件夹失败（%s）", display, e)
                         continue
                     except core.FolderFetchError as e:
                         folder_failures += 1
+                        eq.put(("folder_size", account_id, plan.name[0], "unknown", None, None))
                         self.log.warning("%s：取信失败（%s）", display, e)
                         continue
                 server_total, pending_total, _ = totals()
@@ -5052,6 +5544,9 @@ class BackupApp:
             while True:
                 ev = self.events.get_nowait()
                 self._handle_event(ev)
+                if (ev[0] == "folders_loaded" and len(ev[1]) > 3 and ev[1][3]):
+                    # Let Tk paint the folder tree before draining the queued size-preview events.
+                    break
         except queue.Empty:
             pass
         self._flush_message_rows()
@@ -5073,6 +5568,14 @@ class BackupApp:
             self._on_phase(*ev[1:])
         elif kind == "totals":
             self._on_totals(*ev[1:])
+        elif kind == "folder_preview_size":
+            self._on_folder_preview_size(*ev[1:])
+        elif kind == "folder_preview_done":
+            self._on_folder_preview_done(ev[1])
+        elif kind == "folder_size":
+            self._on_folder_size(*ev[1:])
+        elif kind == "folder_sizes_done":
+            self._on_folder_sizes_done(ev[1])
         elif kind == "message":
             self._on_message_event(*ev[1:])
         elif kind == "account_done":
@@ -5091,8 +5594,30 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        preview_interrupted = account_id in self._loading_folder_ids
+        if preview_interrupted:
+            self._folder_preview_ignored_ids.add(account_id)
+            stop_event = self._folder_preview_stop_events.get(account_id)
+            if stop_event is not None:
+                stop_event.set()
         state["messages"] = []
         state["row_index"] = 0
+        state["size_scan_started"] = True
+        state["size_scan_complete"] = False
+        for row in state["folder_rows"]:
+            row["pending_size_status"] = None
+            row["pending_size_bytes"] = None
+            if preview_interrupted:
+                row["size_status"] = None
+                row["size_bytes"] = None
+            if row["var"].get():
+                row["size_status"] = "scanning"
+                row["size_bytes"] = None
+                row["pending_size_status"] = "scanning"
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
         state["server_total"] = state["pending_total"] = state["backed"] = 0
         state["pending_bytes"] = state["done_bytes"] = 0
         state["speed"] = SpeedTracker()
@@ -5180,6 +5705,7 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        self._on_folder_sizes_done(account_id)
         failure_parts = []
         if fetch_failed:
             failure_parts.append(f"取信失败 {fetch_failed} 封")
@@ -5216,14 +5742,14 @@ class BackupApp:
                            account_display(account) if account else account_id,
                            fetch_failed_missing, fetch_failed_no_bad, fetch_failed_malformed,
                            fetch_failed_timeout)
-        # 终态图标只挂给仍勾选（仍有备份意愿）的账户：脱钩即意愿移除，不挂结果也不进冷却
+        # 终态图标只挂给仍勾选（仍有备份意愿）的账户：脱钩即意愿移除，不挂结果图标
         if account_id in self._checked_accounts:
             if stopped:
                 ttl = STOPPED_ICON_TTL_S
             elif partial:
                 ttl = None      # 黄色警告常驻到下次启动/重跑/取消勾选
             else:
-                ttl = DONE_COOLDOWN_S
+                ttl = DONE_ICON_TTL_S
             self._schedule_result_icon(
                 account_id, (kind, backed, skipped, seconds, pending, fetch_failed, folder_failures), ttl)
         else:
@@ -5243,6 +5769,7 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        self._on_folder_sizes_done(account_id)
         failed_account = self._find_account(account_id)
         name = account_display(failed_account) if failed_account is not None else account_id
         state["run_phase"] = PHASE_IDLE
@@ -5382,8 +5909,7 @@ class BackupApp:
         progress, index, reconnect = stats.progress, stats.index, stats.reconnect
         phase = state["phase_kind"]
         view = account_rates(state, now) if phase == "download" else None
-        recent = [ms for at, ms in stats.batches if at >= now - DIAG_BATCH_WINDOW_S]
-        batch = progress.last_batch
+        recent = [ms for at, ms in stats.fetches if at >= now - DIAG_FETCH_WINDOW_S]
         inflight = progress.inflight
         reason = reconnect.last_reason
         return {
@@ -5395,15 +5921,11 @@ class BackupApp:
             "rate_msgs_per_min": round(view[0], 1) if view else None,
             "rate_bytes_per_s": round(view[1], 1) if view else None,
             "eta_s": round(view[2]) if view and view[2] is not None else None,
-            "batch_msgs": batch.msgs if batch else None,
-            "batch_bytes": batch.bytes if batch else None,
             "fetch_ms_avg": round(sum(recent) / len(recent), 1) if recent else None,
             "fetch_ms_p95": round(_p95(recent), 1) if recent else None,
             "fetch_ms_max": round(progress.max_fetch_ms, 1) if progress.max_fetch_ms is not None else None,
-            "inflight_msgs": inflight.msgs if inflight else None,
             "inflight_bytes": inflight.bytes if inflight else None,
             "inflight_elapsed_s": round(now - inflight.started_at, 1) if inflight else None,
-            "quota_wait_s": round(progress.quota_wait_s, 1),
             "fetch_failed": progress.fetch_failed,
             "fetch_failed_missing": progress.fetch_failed_missing,
             "fetch_failed_no_bad": progress.fetch_failed_no_bad,

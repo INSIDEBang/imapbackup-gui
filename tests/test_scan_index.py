@@ -398,8 +398,8 @@ def test_index_write_failure_only_disables_the_index(tmp_path):
     assert index._stats.disabled and index._disabled
 
 
-def test_writer_commits_registered_messages_at_every_batch_end(tmp_path):
-    """每批结束即提交：另一连接在 on_batch 时能看到本批已登记的消息。"""
+def test_writer_commits_registered_messages_after_every_message(tmp_path):
+    """每封写完即提交：另一连接在 on_fetch 时能看到此前每封都已登记。"""
     root = tmp_path / "backup"
     raws = {uid: (f"From: s@example.com\r\nSubject: {uid}\r\n"
                   f"Message-Id: <{uid}@x>\r\n\r\nbody {uid}\r\n").encode()
@@ -410,17 +410,17 @@ def test_writer_commits_registered_messages_at_every_batch_end(tmp_path):
     counts: list[int] = []
     reader = sqlite3.connect(core.INDEX_DIR / core.DB_NAME)
     try:
-        def on_batch(_stats):
+        def on_fetch(_fetch_ms):
             counts.append(reader.execute("SELECT COUNT(*) FROM message").fetchone()[0])
 
         progress = core.download_messages(
             UidFetchServer(raws), "acct/INBOX.mbox", ids, False, True, False,
             root, False, True, LOG, foldername="INBOX", index_mbox=writer,
-            on_batch=on_batch)
+            on_fetch=on_fetch)
     finally:
         reader.close()
         index.close()
-    assert counts == [64, 66], counts
+    assert counts == list(range(1, 67)), counts
     assert progress.backed == 66
 
     stats = core.IndexStats()
@@ -576,7 +576,7 @@ def test_cli_cold_warm_overwrite_and_db_deletion(tmp_path, monkeypatch, caplog):
 
     cold = MainServer(messages=3)
     run(cold)
-    assert cold.body_fetches == [[1, 2, 3]]
+    assert cold.body_fetches == [[1], [2], [3]]
     assert (root / "x@y.com/INBOX.mbox").exists()
 
     scans: list[str] = []
@@ -607,7 +607,7 @@ def test_cli_cold_warm_overwrite_and_db_deletion(tmp_path, monkeypatch, caplog):
     run_with_overwrite = overwritten
     monkeypatch.setattr(core, "connect_and_login", lambda _cfg, _log: run_with_overwrite)
     assert core.main([*args, "-y"]) == 0
-    assert overwritten.body_fetches == [[1, 2, 3]]
+    assert overwritten.body_fetches == [[1], [2], [3]]
     assert (root / "x@y.com/INBOX.mbox").read_bytes().count(b"From nobody ") == 3
 
     after = MainServer(messages=3)
@@ -630,7 +630,7 @@ def test_cli_backup_continues_when_the_index_directory_is_unwritable(tmp_path, m
     with caplog.at_level(logging.WARNING, logger=log.name):
         assert core.main(args) == 0
 
-    assert server.body_fetches == [[1, 2]]
+    assert server.body_fetches == [[1], [2]]
     assert (root / "x@y.com/INBOX.mbox").read_bytes().count(b"From nobody ") == 2
     assert any("Local scan index disabled" in record.message for record in caplog.records)
 

@@ -285,17 +285,17 @@ def test_version_answers_without_starting_a_run(tmp_path, monkeypatch, console_c
     assert "--version" in core.build_arg_parser().format_help()
 
 
-def test_cli_runs_uid_scan_and_batch_fetch_end_to_end(run_main):
-    """WP-1：CLI 一次备份走 UID 扫描 + 单批正文取信，逐封报告与账户汇总保持不变。"""
+def test_cli_runs_uid_scan_and_per_message_fetch_end_to_end(run_main):
+    """CLI 一次备份走 UID 扫描 + 逐封正文取信（ADR 0018），逐封报告与账户汇总保持不变。"""
     server = MainServer(messages=3)
     res = run_main(connect_like(server), "--folders", "INBOX")
     parsed = records(log_lines(res.log_dir))
 
     assert res.outcome == "returned" and res.code == 0, f"{res.outcome} {res.code}"
     assert [call for call in server.uid_calls if call[0] == "SEARCH"] == [("SEARCH", ["ALL"])]
-    assert server.body_fetches == [[1, 2, 3]], server.body_fetches
+    assert server.body_fetches == [[1], [2], [3]], server.body_fetches
     assert [call for call in server.fetches if "BODY.PEEK[]" in call[1]] == [
-        ("1,2,3", core.BODY_FETCH_ITEMS)], server.fetches
+        (str(uid), core.BODY_FETCH_ITEMS) for uid in (1, 2, 3)], server.fetches
 
     summary = [p for p in parsed if p["msg"].startswith("Account ")]
     assert len(summary) == 1 and summary[0]["level"] == "INFO", summary
@@ -325,7 +325,7 @@ def test_cli_continues_after_a_folder_select_failure(run_main):
 
 
 def test_cli_continues_after_a_whole_folder_body_rejection(run_main):
-    """C 组：整批逐封 NO/BAD 升级为文件夹失败，CLI 记录后继续下一个文件夹。"""
+    """C 组：文件夹对每封正文都回 NO/BAD 时按取信失败计数（不是文件夹失败），CLI 继续下一个文件夹。"""
     server = MainServer(messages=1, folders=("INBOX", "ZZ_Ok"), no_bad_folders={"INBOX"})
     res = run_main(connect_like(server), "--folders", "INBOX,ZZ_Ok")
     parsed = records(log_lines(res.log_dir))
@@ -333,8 +333,10 @@ def test_cli_continues_after_a_whole_folder_body_rejection(run_main):
     assert res.outcome == "returned" and res.code == 0, f"{res.outcome} {res.code}"
     summary = [p for p in parsed if p["msg"].startswith("Account ")]
     assert len(summary) == 1, summary
-    assert "1 backed, 0 skipped, 0 fetch failed, 1 folder failure(s)" in summary[0]["msg"], summary
-    assert any(p["level"] == "WARNING" and "INBOX: folder failed (fetch): "
-               "every UID in a FETCH batch was rejected" in p["msg"] for p in parsed), parsed
+    assert "1 backed, 0 skipped, 1 fetch failed, 0 folder failure(s)" in summary[0]["msg"], summary
+    assert any(p["level"] == "WARNING" and "INBOX: 1 message(s) could not be fetched "
+               "(missing=0, no_bad=1, malformed=0, timeout=0)" in p["msg"] for p in parsed), parsed
+    # INBOX 那封请求两次（服务器拒绝后重试一次），ZZ_Ok 那封一次
+    assert server.body_fetches == [[1], [1], [1]], server.body_fetches
     mbox = (res.mbox_dir / "x@y.com" / "ZZ_Ok.mbox").read_bytes()
     assert mbox.count(b"From nobody ") == 1, mbox

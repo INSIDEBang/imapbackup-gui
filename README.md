@@ -26,11 +26,11 @@ Somewhat to my surprise it was considered useful by quite a few people throughou
 |--------|---------------|--------|-------|
 | `imapbackup.py` | 2.5+ (Python 2.x) | Legacy/Frozen | Includes optional gzip compression logic. No longer updated. |
 | `imapbackup38.py` | 3.8+ | Maintenance | Transitional Python 3 port retaining original structure. |
-| `imapbackup312.py` | 3.12+ | Experimental | Modernized: structured configuration, improved error handling, quiet mode support, enhanced SSL handling. |
+| `imapbackup312.py` | 3.14+ | Experimental | Modernized: structured configuration, improved error handling, quiet mode support, enhanced SSL handling. |
 
-The new Python 3.12+ script drops on‑the‑fly compression (you can compress the resulting `mbox` files afterward with your tool of choice) and focuses on clean, dependency‑free operation using only the standard library.
+The new Python 3.14+ script drops on‑the‑fly compression (you can compress the resulting `mbox` files afterward with your tool of choice) and focuses on clean, dependency‑free operation using only the standard library.
 
-## Quick Start (Python 3.12+)
+## Quick Start (Python 3.14+)
 
 ```bash
 python imapbackup312.py \
@@ -43,7 +43,7 @@ python imapbackup312.py \
   --quiet
 ```
 
-Key options (3.12 script):
+Key options (3.14 script):
 
 * `--folders` and `--exclude-folders` are mutually exclusive. Each takes a comma-separated list of folder display names, matched either exactly or as a path prefix, so `Archive` also covers every folder nested under it (`INBOX` does not catch `INBOX/archive`). Chinese names as printed after connecting work as-is; a value that matches nothing exits with the account's folder list instead of backing up an empty selection.
 * Full-message downloads always use read-only `BODY.PEEK[]`. `--icloud` remains accepted for command-line compatibility but no longer changes the fetch command.
@@ -58,13 +58,13 @@ To view all options:
 python imapbackup312.py --help
 ```
 
-## Quick Start — GUI (Python 3.12+)
+## Quick Start — GUI (Python 3.14+)
 
 ```bash
 python imapbackup_gui.py
 ```
 
-A single-window front-end for people who would rather not use a terminal: manage your accounts (name, address, server, SSL, port, password) in the Settings page, pick one in the list on the left of the backup page and connect to load that account's folder tree (collapsible, with cascade-selectable checkboxes), choose the mbox/eml output format, then start the backup and watch each message appear in the table with live server/pending/backed counts. "备份所选" runs every checked account in list order (accounts are checked by default; the row checkboxes plus 全选/反选/清空 pick the set); each account keeps its own folders, message list and progress, and one failing account does not stop the others. Stop is cooperative (it finishes the current message), reruns are incremental, and the app data goes to `%LOCALAPPDATA%\imapbackup-gui\`: daily logs under `log\`, per-user UI settings, and the rebuildable local scan index under `index\`. Passwords are stored in the settings file encrypted with the Windows DPAPI (current user, current machine only), never in plain text. It runs the same backup code as the CLI above, so the two never drift apart. The interface text is Chinese.
+A single-window front-end for people who would rather not use a terminal: manage your accounts (name, address, server, SSL, port, password, and each account's own backup location) in the Settings page, pick one in the list on the left of the backup page and connect to load that account's folder tree (collapsible, with cascade-selectable checkboxes), choose the mbox/eml output format, then start the backup and watch each message appear in the table with live server/pending/backed counts. "备份所选" runs every checked account in list order (accounts are checked by default; the row checkboxes plus 全选/反选/清空 pick the set); each account keeps its own folders, message list and progress, and one failing account does not stop the others. Stop is cooperative (it finishes the current message), reruns are incremental, and the app data goes to `%LOCALAPPDATA%\imapbackup-gui\`: daily logs under `log\`, per-user UI settings, and the rebuildable local scan index under `index\`. Passwords are stored in the settings file encrypted with the Windows DPAPI (current user, current machine only), never in plain text. It runs the same backup code as the CLI above, so the two never drift apart. The interface text is Chinese.
 
 ## What Changed in 1.5.2 (Experimental Python 3.12 modernization)
 
@@ -83,7 +83,21 @@ A single-window front-end for people who would rather not use a terminal: manage
 
 This fork adds capabilities on top of upstream and ships as a per-user Windows installer for non-technical colleagues. The CLI remains fully usable on its own.
 
-## What Changed in 1.6.0 (fork)
+**Per-account backup locations and immediate manual reruns (upcoming, not yet released)**
+
+* Backup output moves from one shared root to a per-account setting: each account carries its own backup location in the settings file (version 3), the Settings page's "账户" form gets a 当前备份位置 row (path, browse, use-default), and the "备份" category only holds the default location that prefills new accounts. The shared-root wording in the 1.6.1 notes below describes the released behavior; this model replaces it in the next release (ADR 0019).
+* Migration is one-way and read-time only, v1 → v2 → v3: the old shared root is copied to every account, and the migration rewrites settings only — it never touches mail files. A corrupt account path is kept empty with a warning instead of silently falling back to the default location (the Windows known Downloads folder's 邮件备份 subfolder, falling back to `home\Downloads\邮件备份` when that cannot be resolved).
+* Runs validate the path before connecting: a manual start warns on an empty path, skipped accounts are listed up front, and a backup worker creates the output directory before signing in, so an unusable location fails before any IMAP connection — with no default fallback. Each worker uses the path snapshot taken at launch, so changing a path mid-run only affects the next run. Different accounts may share one root (account sub-directories are still named by email address, so backups never mix), and changing a location never moves existing mail.
+* Each account can enable one read-only previous backup root. Select the **parent directory that contains the account folder**, not the account folder itself; the app appends the sanitized email address. The path field and Browse button stay disabled until "检查旧备份位置" is checked. For each selected format, local Message-Ids are unioned across the current and previous locations; a message is pending only when an enabled format is missing from both. Missing formats are written only to the current location, each message is still fetched once, and the previous location is never modified (ADR 0020).
+* An inaccessible previous location fails the account before downloading; an unreadable previous folder fails that folder instead of being treated as empty. The previous location may use the rebuildable index in the application-data directory, but gets no output writer. Matching normalized current/previous paths are scanned only once.
+* After a backup completes or partially completes, a checked, idle account with complete settings can be restarted immediately via "备份所选". The green check still displays for 60 seconds as feedback only. Running or stopping accounts are not started again.
+* At startup, all accounts with complete connection settings load their folder lists in the background, without prompting for passwords. Each folder tree appears as soon as its list arrives, so users can select folders or start backup without waiting for size estimates. A read-only background scan previews server-reported approximate cloud sizes for every listed folder, including unchecked folders. The summary stays blank before the preview begins and shows a spinner during the preview. Each folder row shows when its scan starts, then displays its estimate or an unknown size as soon as the result arrives. The account total uses checked folders only. Starting backup takes precedence over the preview and stops remaining preview scans. Pending backup size is calculated during the backup planning pass using dual-location/per-format dedupe. Failed scans are marked unknown/incomplete. These are message-size estimates, not mailbox quota or local disk usage; previewing does not fetch full message bodies.
+* An `.eml` is published only after its temporary file closes successfully. Before checking existing backups, a backup run removes the app's abandoned `.eml` temporary files in the selected folders at the current location when it can verify that the writer has exited. Other files and uncertain cases are left alone. Previews and the read-only previous location never clean up files.
+* A failed mbox append is rolled back to the recorded end of the file. If the app was force-closed, the next backup checks the pending write before deduplication: it keeps a verified complete append or removes just the tail it can confirm belongs to the interrupted write. The backup then fetches only messages that still lack a selected format, and writes only the missing formats. An unfinished mbox at a previous location is not repaired there or used for deduplication. If different paths (for example, a Windows junction) designate the same location, remove the duplicate previous location before backing up.
+* If mbox recovery is uncertain, or an mbox rollback or close fails, the backup reports the file to inspect rather than trusting it. Keep the `.imapbackup-mbox` recovery directory in the backup location; do not delete its files to bypass a warning. Linked mbox files are not used as write targets. The explicit CLI overwrite option still replaces the entire current mbox and clears its recovery records. Recovery covers write errors and app termination with one writer per output, not power loss, pre-existing damage, or edits by another program.
+* Automatic and scheduled backups and disk-space protection are not part of this change.
+
+## What Changed in 1.6.1 (fork)
 
 **Output formats and incremental scanning**
 
@@ -96,10 +110,9 @@ This fork adds capabilities on top of upstream and ships as a per-user Windows i
 **First-run throughput**
 
 * Folder scans ask for the full UID list (`UID SEARCH ALL`) and then read the `Message-Id` and size headers 500 UIDs at a time, so a folder with thousands of messages costs a handful of round trips instead of one per message. Messages without a `Message-Id` still get the same synthetic id as before, so existing backups keep matching.
-* Bodies are fetched in batches of at most 64 messages or 32 MiB (by `RFC822.SIZE`; a single larger message gets a batch of its own), so progress arrives in blocks of up to 64 messages — a quiet stretch between two blocks is the next request still running, not a hang. A batch is parsed in full before anything is written, so a bad response writes nothing from that batch. Each account keeps one connection with at most one request in flight, and batches follow each other with no sleep, token bucket or adaptive throttle — when a provider quietly slows down, the client keeps its fixed pace instead of guessing at a rate.
-* Multiple GUI accounts share a 64 MiB process-wide in-flight body-fetch quota, measured by each batch's declared `RFC822.SIZE` total. A batch that does not fit waits without being shrunk; this keeps the request shape deterministic while bounding concurrent fetch memory. The quota is an internal guardrail, not a setting, and its wait time is recorded only in local diagnostics.
-* A batch the server rejects is retried once, then split into single-message fetches. A message that still comes back missing or malformed is counted as a fetch failure (取信失败) once per folder, even across reconnect retries, and left pending for the next run; if a retry does fetch it, it is no longer counted. The warning printed when a folder finishes lists only failures that folder has not reported yet, so a reconnect retry reports each message once and prints nothing when there is nothing new. A folder counts as a folder failure when it cannot be scanned or selected, when every message in a batch is refused outright, or when the server renumbers it twice in one run. Either way the rest of the account keeps going. The CLI runs the same scan, batch and reconnect code with the same flags, normal-path output and exit codes, and writes no diagnostic files.
-* A body fetch that hits the 60-second socket read timeout is retried after reconnecting in batches of half the size (64 → 32 → 16 → … → 1), so a server that chokes on one big request costs two more round trips instead of one per message; a message that still times out on its own is counted as a fetch failure (超时) and skipped for that run, while the rest of the batch is still backed up. Those halved sizes last for the rest of that folder's run and start over next run. Reconnecting after such a timeout does not consume the five-attempt reconnect budget and does not back off. The folder warning lists all four failure buckets (`missing`, `no_bad`, `malformed`, `timeout`).
+* Bodies are fetched one message at a time (ADR 0018): one single-UID `BODY.PEEK[]` request per pending message, in UID order, written to disk as soon as it arrives. There is no batching, no halving and no shared quota — a failed request affects only its own message. Each account keeps one connection with one request in flight, and requests follow each other with no sleep or adaptive throttle. The first full backup of a large mailbox is therefore slower than with batched fetches; incremental runs only fetch what is missing, so they are barely affected.
+* A request the server rejects (NO/BAD) is retried once. A message that then still comes back missing or malformed is counted as a fetch failure (取信失败) once per folder, even across reconnect retries, and left pending for the next run; if a retry does fetch it, it is no longer counted. The warning printed when a folder finishes lists only failures that folder has not reported yet, so a reconnect retry reports each message once and prints nothing when there is nothing new. A folder counts as a folder failure when it cannot be scanned or selected, or when the server renumbers it twice in one run. Either way the rest of the account keeps going. The CLI runs the same scan, fetch and reconnect code with the same flags, normal-path output and exit codes, and writes no diagnostic files.
+* A body fetch that hits the 60-second socket read timeout is given up for that run: the message is counted as a fetch failure (超时), skipped until the next run, and the connection is rebuilt at once. Rebuilding after such a timeout does not consume the five-attempt reconnect budget and does not back off. Rerunning the backup retries the message. The folder warning lists all four failure buckets (`missing`, `no_bad`, `malformed`, `timeout`).
 
 **Terminal output**
 
@@ -109,7 +122,7 @@ This fork adds capabilities on top of upstream and ships as a per-user Windows i
 * Each folder's sync starts with a full-width separator (e.g. `── [3/8] Sent Messages ──`) so it is easy to see where one folder ends and the next begins.
 * Each account's run ends with a summary line counting backed and skipped messages, fetch failures, folder failures and elapsed time; failed messages are left for the next run.
 * Log level names are spelled out (`INFO` instead of `I`).
-* Each run opens with a version banner (`imapbackup v1.6.0 starting`) so the version is visible before the first network attempt. `--quiet` keeps it out of the terminal but not out of the run log.
+* Each run opens with a version banner (`imapbackup v1.6.1 starting`) so the version is visible before the first network attempt. `--quiet` keeps it out of the terminal but not out of the run log.
 
 **Run log**
 
@@ -119,7 +132,7 @@ This fork adds capabilities on top of upstream and ships as a per-user Windows i
 
 **Diagnostic sampling (GUI)**
 
-* While a backup runs, the GUI appends a local diagnostic sample to `%LOCALAPPDATA%\imapbackup-gui\log\diag-YYYY-MM-DD.jsonl`: one line per active account every 10 seconds, plus a line at once on every phase change and at account/run end. Each line holds phases, counts, rates, ETA, batch timings, fetch/folder failure counts, index hit/rebuild counters and reconnect counters; rates and ETA use the same 120-second window as the second status line. A sample also reports the body batch currently on the wire — how many messages it declares, how many bytes, and how long it has been waiting — plus the longest single body batch that account has taken this run, so a batch that runs for minutes is visible while it is still in flight instead of only after it finishes. Schema version 2; readers that ignore unknown or missing fields keep working on older files.
+* While a backup runs, the GUI appends a local diagnostic sample to `%LOCALAPPDATA%\imapbackup-gui\log\diag-YYYY-MM-DD.jsonl`: one line per active account every 10 seconds, plus a line at once on every phase change and at account/run end. Each line holds phases, counts, rates, ETA, per-message fetch timings, fetch/folder failure counts, index hit/rebuild counters and reconnect counters; rates and ETA use the same 120-second window as the second status line. A sample also reports the body fetch currently on the wire — how many bytes it declares and how long it has been waiting — plus the longest single fetch that account has taken this run, so a message that runs for minutes is visible while it is still in flight instead of only after it finishes. Schema version 3 (batch and quota fields were removed in ADR 0018); readers that ignore unknown or missing fields keep working on older files.
 * The files never leave the machine and are never uploaded. Only a whitelist of fields is written — account address, server host, folder display names and numbers — never the account display name, subjects, senders, recipients, date headers, Message-Ids, `.eml` file names, attachment names, message bodies, passwords or tokens. Files older than 14 days are deleted on startup and at the start of each run, and only `diag-*.jsonl` is removed; `run-*.log`, settings and backups are untouched. If the file cannot be written, diagnostics are disabled for the session with one warning in the run log and the backup carries on. The CLI writes none.
 
 **Local scan index**
@@ -215,11 +228,11 @@ Remove-Item "D:\data\Downloads\mail_backup\&UXZO1mWHTvZZOQ-"
 
 ## Versioning
 
-The version number lives in `imapbackup312.py` (`__version__`) and is duplicated verbatim in `imapbackup_gui.py`: the CLI and the GUI are one project and carry one version — currently 1.6.0. Optimizations stay on 1.6.x; swapping the GUI framework would move the project to 1.7.0 or 2.0.0. `imapbackup.py` and `imapbackup38.py` are frozen/transitional and still report `1.4h`, outside this numbering. Bump the two literals together, and only when intended — never as a side effect of a feature commit. The installer carries the same number: `packaging/imapbackup-gui.iss` (`#define MyAppVersion`, which also names the setup file and the registered `AppVersion`) and the completion message in `packaging/build.bat` must move in the same change.
+The version number lives in `imapbackup312.py` (`__version__`) and is duplicated verbatim in `imapbackup_gui.py`: the CLI and the GUI are one project and carry one version — currently 1.6.1. Optimizations stay on 1.6.x; swapping the GUI framework would move the project to 1.7.0 or 2.0.0. `imapbackup.py` and `imapbackup38.py` are frozen/transitional and still report `1.4h`, outside this numbering. Bump the two literals together, and only when intended — never as a side effect of a feature commit. The installer carries the same number: `packaging/imapbackup-gui.iss` (`#define MyAppVersion`, which also names the setup file and the registered `AppVersion`) and the completion message in `packaging/build.bat` must move in the same change.
 
 The Windows installer is built from `packaging/` (see Fork Notes); release tags are cut when a version line wraps up.
 
-The fixed batching, timeout recovery, payload and quota decisions are recorded in [ADR 0013](docs/adr/0013-fixed-batching-no-adaptive-throttle.md), [ADR 0014](docs/adr/0014-body-fetch-timeout-split-and-give-up.md), [ADR 0015](docs/adr/0015-body-batch-payload-64-32mib.md), [ADR 0016](docs/adr/0016-body-fetch-timeout-binary-halving.md) and [ADR 0017](docs/adr/0017-process-wide-fetch-quota.md). The implementation contract and acceptance evidence are in [the backup-throughput specification](docs/specs/backup-throughput.md).
+Bodies are fetched one message at a time, as recorded in [ADR 0018](docs/adr/0018-one-message-per-fetch.md); it supersedes the earlier batching ([ADR 0013](docs/adr/0013-fixed-batching-no-adaptive-throttle.md), [ADR 0015](docs/adr/0015-body-batch-payload-64-32mib.md)), timeout halving ([ADR 0016](docs/adr/0016-body-fetch-timeout-binary-halving.md)) and shared quota ([ADR 0017](docs/adr/0017-process-wide-fetch-quota.md)) decisions, and keeps only the give-up rule of [ADR 0014](docs/adr/0014-body-fetch-timeout-split-and-give-up.md). The [backup-throughput specification](docs/specs/backup-throughput.md) remains the record of that effort; its batching, halving and quota sections no longer describe the implementation.
 
 ## Contributing
 

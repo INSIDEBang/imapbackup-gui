@@ -20,6 +20,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -163,6 +164,16 @@ def load_folders(app, names, account_id=None):
     account = app._find_account(account_id)
     app.events.put(("folders_loaded", (account_id, names, app._account_snapshot(account))))
     pump(app)
+
+
+def clear_folder_load_state(app):
+    """丢弃用例中未完成的合成文件夹加载与预览状态。"""
+    for stop_event in app._folder_preview_stop_events.values():
+        stop_event.set()
+    app._loading_folder_ids.clear()
+    app._folder_list_loading_ids.clear()
+    app._folder_preview_stop_events.clear()
+    app._folder_preview_ignored_ids.clear()
 
 
 def clear_folders(app):
@@ -402,6 +413,44 @@ def test_eta_format_uses_ceiling_minutes(seconds, expected):
     assert g._format_eta(seconds) == expected
 
 
+def test_startup_loads_all_configured_account_folders_without_switching(monkeypatch):
+    first, selected, incomplete = (g.new_account() for _ in range(3))
+    for account, user in ((first, "first@example.com"), (selected, "selected@example.com"),
+                          (incomplete, "incomplete@example.com")):
+        account.update(user=user, server="imap.example.com")
+    first["password_dpapi"] = selected["password_dpapi"] = "fake-cipher"
+    monkeypatch.setattr(g.BackupApp, "_read_ui_settings", lambda _: {
+        "accounts": [first, selected, incomplete], "selected_account": selected["id"],
+    })
+    monkeypatch.setattr(g, "_dpapi_decrypt", lambda _: "fake-password")
+    monkeypatch.setattr(g.BackupApp, "_setup_logging", lambda _: None)
+    monkeypatch.setattr(g, "_make_tray", lambda *_: None)
+    monkeypatch.setattr(g.threading, "Thread", sync_thread)
+    monkeypatch.setattr(g.BackupApp, "_ask_password", lambda *_: pytest.fail("startup must not prompt"))
+    connected = []
+
+    def connect(config, _log):
+        connected.append(config.user)
+        return UidFetchServer({})
+
+    monkeypatch.setattr(g.core, "connect_and_login", connect)
+    monkeypatch.setattr(g.core, "connect_for_reconnect", connect)
+    instance = g.BackupApp()
+    try:
+        assert sorted(connected) == [first["user"], selected["user"]]
+        assert instance.folder_loading.winfo_manager() == "grid"
+        assert instance.folder_size_summary.cget("text") == ""
+
+        pump(instance)
+        instance._switch_account(first["id"])
+        assert [row["foldername"] for row in instance.folder_rows] == ["INBOX"]
+        assert sorted(connected) == [first["user"], selected["user"]]
+    finally:
+        for job in instance.root.tk.splitlist(instance.root.tk.call("after", "info")):
+            instance.root.after_cancel(job)
+        instance.root.destroy()
+
+
 def test_window_initial_state(app):
     assert app.root.title() == "IMAP Backup GUI"
     assert is_disabled(app.start_btn)
@@ -541,7 +590,9 @@ def test_folder_tree_structure(app):
     assert len(app._folder_nodes[DUP]["rows"]) == 2, len(app._folder_nodes[DUP]["rows"])
     assert row_by(app, DUP_A)["check_btn"] is row_by(app, DUP_B)["check_btn"]
     dup_widgets = app._folder_nodes[DUP]["frame"].winfo_children()[0].winfo_children()
-    assert len(dup_widgets) == 2, len(dup_widgets)
+    assert len(dup_widgets) == 3, len(dup_widgets)
+    assert app._folder_nodes[DUP]["size_label"] in dup_widgets
+    assert row_by(app, DUP_A)["check_btn"] in dup_widgets
     assert app._folder_nodes[DUP]["frame"].master is app._folder_nodes[PARENT]["kids"]
     assert app._folder_nodes[LEAF]["frame"].master is app._folder_nodes[SYNTH]["kids"]
     app.root.update()
@@ -609,7 +660,7 @@ def test_editing_credentials_triggers_a_silent_reload(app, monkeypatch):
     state = app._state(account["id"])
     calls: list[str] = []
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
     # 快照与现值一致 → 不重拉
     state["snapshot"] = app._account_snapshot(account)
@@ -624,7 +675,7 @@ def test_editing_credentials_triggers_a_silent_reload(app, monkeypatch):
     # 进行中不重复起线程
     app._maybe_load_folders(account["id"])
     assert calls == [account["id"]], calls
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     account["server"] = V["server"]
 
 
@@ -736,6 +787,122 @@ def test_totals_message_and_done_events_fill_the_ui(app):
     assert app.backed_count == 1 and "已备份 1 / 23" in app.count_var.get(), app.count_var.get()
     # 第一行插入时收掉空态提示
     assert app.list_ph.winfo_manager() == "", app.list_ph.winfo_manager()
+
+
+def test_folder_size_state_events_render_per_folder_estimates(app):
+    aid = app._selected_account_id
+    load_folders(app, NAMES)
+    try:
+        app.events.put(("folder_size", aid, "INBOX", "scanning", None, None))
+        pump(app)
+        node = app._folder_nodes[("INBOX",)]
+        assert node["size_label"].cget("text") == "统计中…"
+
+        app.events.put(("folder_size", aid, "INBOX", "known", 1536, 512))
+        pump(app)
+        assert node["size_label"].cget("text") == f"约 {g.core.pretty_byte_count(1536)}"
+
+        app.events.put(("folder_size", aid, "INBOX", "unknown", None, None))
+        pump(app)
+        assert node["size_label"].cget("text") == "大小未知"
+    finally:
+        load_folders(app, NAMES)
+
+
+def test_folder_size_summary_uses_selected_folders_and_marks_partial(app):
+    aid = app._selected_account_id
+    load_folders(app, NAMES)
+    try:
+        app._set_all_folders(False)
+        for folder in ("INBOX", "Archive/2024", OTHER):
+            row_by(app, folder)["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("account_begin", aid))
+        for folder, size, pending in (("INBOX", 1536, 512),
+                                      ("Archive/2024", 2048, 0), (OTHER, 4096, 1024)):
+            app.events.put(("folder_size", aid, folder, "known", size, pending))
+        app.events.put(("folder_sizes_done", aid))
+        pump(app)
+
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(1536 + 2048 + 4096) in summary, summary
+        assert g.core.pretty_byte_count(512 + 1024) in summary, summary
+
+        row_by(app, "Archive/2024")["var"].set(False)
+        row_by(app, OTHER)["var"].set(False)
+        app._render_folder_checks()
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(1536) in summary, summary
+        assert g.core.pretty_byte_count(512) in summary, summary
+        assert g.core.pretty_byte_count(1536 + 2048 + 4096) not in summary, summary
+
+        row_by(app, OTHER)["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("folder_size", aid, OTHER, "unknown", None, None))
+        pump(app)
+        assert "统计不完整" in app.folder_size_summary.cget("text")
+    finally:
+        load_folders(app, NAMES)
+
+
+def test_pending_size_estimate_is_invalidated_when_output_format_changes(app):
+    account_id = app._selected_account_id
+    account = current_account(app)
+    old_formats = (bool(account.get("mbox", False)), bool(account.get("eml", True)))
+    old_selected = {row["foldername"] for row in app.folder_rows if row["var"].get()}
+    load_folders(app, NAMES)
+    try:
+        app._set_all_folders(False)
+        row_by(app, "INBOX")["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("folder_size", account_id, "INBOX", "known", 8192, 2048))
+        app.events.put(("folder_sizes_done", account_id))
+        pump(app)
+        assert g.core.pretty_byte_count(2048) in app.folder_size_summary.cget("text")
+
+        app.mbox_var.set(not app.mbox_var.get())
+        app._on_format_change()
+        summary = app.folder_size_summary.cget("text")
+        assert "待备份：开始后统计" in summary
+        assert g.core.pretty_byte_count(2048) not in summary
+    finally:
+        app.mbox_var.set(old_formats[0])
+        app.eml_var.set(old_formats[1])
+        app._on_format_change()
+        for row in app.folder_rows:
+            row["var"].set(row["foldername"] in old_selected)
+        app._render_folder_checks()
+        load_folders(app, NAMES)
+
+
+def test_folder_size_summary_is_restored_when_switching_accounts(app, monkeypatch):
+    account_id = app._selected_account_id
+    load_folders(app, NAMES)
+    app._set_all_folders(False)
+    row_by(app, "INBOX")["var"].set(True)
+    app._render_folder_checks()
+    app.events.put(("account_begin", account_id))
+    app.events.put(("folder_size", account_id, "INBOX", "known", 3072, 1024))
+    app.events.put(("folder_sizes_done", account_id))
+    pump(app)
+    expected = app.folder_size_summary.cget("text")
+
+    second = g.new_account()
+    second.update({"name": "大小摘要账户", "user": "size-summary@example.com", "server": "imap.example.com"})
+    app.accounts.append(second)
+    app._refresh_account_list()
+    monkeypatch.setattr(app, "_maybe_load_folders", lambda _account_id: None)
+    try:
+        app._switch_account(second["id"])
+        assert app.folder_size_summary.cget("text") == ""
+        app._switch_account(account_id)
+        assert app.folder_size_summary.cget("text") == expected
+    finally:
+        app.accounts.remove(second)
+        app._states.pop(second["id"], None)
+        app._refresh_account_list()
+        app._switch_account(account_id)
+        load_folders(app, NAMES)
 
 
 def test_message_rows_are_zebra_striped(app):
@@ -903,7 +1070,6 @@ def test_account_done_reports_partial_and_does_not_fill_progress(app):
     state = app._state(aid)
     assert state["result"][0] == "partial", state["result"]
     assert image_name(app._account_rows[aid]["icon"]) == str(app.row_partial_icon)
-    assert app._in_done_cooldown(app._find_account(aid))
 
     app._clear_message_rows()
     app._state(aid).update({"result": None, "result_at": None, "run_phase": g.PHASE_IDLE})
@@ -2766,15 +2932,18 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
         account["password_dpapi"] = g._dpapi_encrypt("密päss")
     load_folders(app, NAMES)     # 勾选按账户记录恢复：INBOX 在树上就是勾上的
     assert row_by(app, "INBOX")["var"].get()
-    app.backup_root_var.set("D:\\bob 备份")
+    account["backup_root"] = "D:\\bob 备份"
+    app.backup_root_var.set("D:\\默认位置")
     app._save_column_config()
     assert app._column_config_loaded
 
     saved = json.loads(config.read_text(encoding="utf-8"))
     assert saved["version"] == g.UI_SETTINGS_VERSION
-    assert saved["backup_root"] == "D:\\bob 备份"
+    assert saved["default_backup_root"] == "D:\\默认位置"
+    assert "backup_root" not in saved
     assert saved["selected_account"] == account["id"]
     record = saved["accounts"][0]
+    assert record["backup_root"] == "D:\\bob 备份"
     assert (record["name"], record["user"], record["server"]) == ("公司", "bob@example.com", "imap.corp.com")
     assert record["ssl"] is False and record["port"] == "1143"
     assert record["mbox"] is True and record["eml"] is False
@@ -2785,13 +2954,14 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
 
     # 重读（等价于重启后的解析）：字段逐个回到账户记录
     reloaded = app._read_ui_settings()
-    assert reloaded["backup_root"] == "D:\\bob 备份"
+    assert reloaded["default_backup_root"] == "D:\\默认位置"
     assert reloaded["selected_account"] == account["id"]
     parsed = reloaded["accounts"][0]
     assert (parsed["name"], parsed["user"], parsed["server"], parsed["port"]) == (
         "公司", "bob@example.com", "imap.corp.com", "1143")
     assert parsed["ssl"] is False and parsed["mbox"] is True and parsed["eml"] is False
     assert parsed["folders"] == ["INBOX"]
+    assert parsed["backup_root"] == "D:\\bob 备份"
     if DPAPI_OK:
         assert g._dpapi_decrypt(parsed["password_dpapi"]) == "密päss"
 
@@ -2815,8 +2985,96 @@ def test_accounts_save_and_restore_round_trip(app, monkeypatch, tmp_path):
     app._render_account_detail()
 
 
+def test_account_backup_root_form_uses_default_only_for_the_edited_account(app, monkeypatch):
+    account = current_account(app)
+    previous_default = app.backup_root_var.get()
+    other = g.new_account("D:\\other")
+    other.update({"user": "path@example.com", "server": "imap.example.com"})
+    app.accounts.append(other)
+    original = account["backup_root"]
+    app.backup_root_var.set("D:\\new-default")
+    assert account["backup_root"] == original and other["backup_root"] == "D:\\other"
+
+    app._refresh_edit_list(account["id"])
+    app._acct_backup_root_var.set("D:\\unsaved")
+    app._on_use_default_backup_root()
+    assert app._acct_backup_root_var.get() == "D:\\new-default"
+    assert account["backup_root"] == original
+    monkeypatch.setattr(app, "_maybe_load_folders", lambda *_a: None)
+    app._on_account_save()
+    assert account["backup_root"] == "D:\\new-default"
+    assert other["backup_root"] == "D:\\other"
+    assert app._card_full["root"] == "D:\\new-default"
+
+    app.accounts.remove(other)
+    app._states.pop(other["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+    app._refresh_edit_list(account["id"])
+    app.backup_root_var.set(previous_default)
+
+
+def test_account_backup_root_browse_changes_only_the_form(app, monkeypatch):
+    account = current_account(app)
+    app._refresh_edit_list(account["id"])
+    original = account["backup_root"]
+    monkeypatch.setattr(g.filedialog, "askdirectory", lambda **_kw: "D:\\chosen")
+    app._choose_backup_root(app._acct_backup_root_var)
+    assert app._acct_backup_root_var.get() == "D:/chosen"
+    assert account["backup_root"] == original
+    app._load_account_form(account)
+
+
+def test_previous_root_form_save_and_readonly_card(app, monkeypatch):
+    account = current_account(app)
+    app._refresh_edit_list(account["id"])
+    app._acct_check_previous_var.set(False)
+    assert is_disabled(app._acct_previous_root_entry)
+    assert is_disabled(app._acct_previous_root_browse)
+    app._acct_previous_root_var.set("D:/kept")
+    app._acct_check_previous_var.set(True)
+    assert not is_disabled(app._acct_previous_root_entry)
+    assert not is_disabled(app._acct_previous_root_browse)
+    titles = []
+
+    def choose(**_kwargs):
+        titles.append(_kwargs["title"])
+        return "D:\\old"
+
+    monkeypatch.setattr(g.filedialog, "askdirectory", choose)
+    app._choose_previous_backup_root()
+    assert "上一层" in titles[0]
+    assert app._acct_previous_root_var.get() == "D:/old"
+    app._on_account_save()
+    assert account["check_previous_root"] is True
+    assert account["previous_backup_root"] == "D:/old"
+    app._render_card(account)
+    assert "只读参与判重" in app.card_previous_label.cget("text")
+    assert "上一层" in app.card_previous_label.cget("text")
+    assert "D:/old" in app.card_previous_label.cget("text")
+    app._acct_check_previous_var.set(False)
+    assert is_disabled(app._acct_previous_root_entry)
+    assert is_disabled(app._acct_previous_root_browse)
+    assert app._acct_previous_root_var.get() == "D:/old"
+    account["check_previous_root"] = False
+    app._render_card(account)
+    assert app.card_previous_label.cget("text") == ""
+    assert app.card_previous_label.winfo_manager() == ""
+    # 说明文字按表单实际宽度换行：固定 wraplength 超出可用宽时会被截断（用户报障）
+    app._show_page(g.PAGE_SETTINGS)
+    try:
+        app.root.update()
+        hint = app._acct_previous_root_hint
+        assert hint.winfo_width() > 1
+        assert int(hint.cget("wraplength")) == hint.winfo_width()
+        assert hint.winfo_reqwidth() <= hint.winfo_width()
+    finally:
+        app._show_page(g.PAGE_BACKUP)
+        app._render_account_detail()
+
+
 def test_accounts_v1_settings_migrate_to_accounts(app, monkeypatch, tmp_path):
-    """v1（单账号 config 节）迁到 v2：账号成列表首项，outdir 变 backup_root，其余节保留。"""
+    """v1（单账号 config 节）经 v2 迁到 v3：账号继承 outdir，其余节保留。"""
     config = tmp_path / "treeview-columns.json"
     widths = {name: int(app.tree.column(name, "minwidth")) + 21 for name in app.tree["columns"]}
     legacy = {
@@ -2835,13 +3093,14 @@ def test_accounts_v1_settings_migrate_to_accounts(app, monkeypatch, tmp_path):
     parsed = app._read_ui_settings()
     assert parsed["version"] == g.UI_SETTINGS_VERSION
     assert parsed["columns"] == widths
-    assert parsed["backup_root"] == "E:\\旧备份"
+    assert parsed["default_backup_root"] == g.DEFAULT_BACKUP_ROOT
     assert parsed[g.CLOSE_ACTION_KEY] == g.CLOSE_ACTION_TRAY
     assert parsed["window"] == legacy["window"]
     assert len(parsed["accounts"]) == 1
     account = parsed["accounts"][0]
     assert account["user"] == "old@example.com" and account["server"] == "imap.old.com"
     assert account["ssl"] is False and account["port"] == "1143"
+    assert account["backup_root"] == "E:\\旧备份"
     assert account["folders"] == [] and account["mbox"] is False and account["eml"] is True
     assert parsed["selected_account"] == account["id"]
     if DPAPI_OK:
@@ -2869,7 +3128,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
     warnings.clear()
     config.write_text(json.dumps({
         "version": g.UI_SETTINGS_VERSION,
-        "backup_root": 42,
+        "default_backup_root": 42,
         "accounts": [
             {"user": "no-id@example.com"},                       # 缺稳定 id：跳过
             {"id": "keep", "user": 42, "server": "imap.ok.com", "ssl": "yes", "port": 993,
@@ -2877,7 +3136,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
         ],
     }), encoding="utf-8")
     parsed = app._read_ui_settings()
-    assert parsed["backup_root"] is None                      # 非字符串回退默认
+    assert parsed["default_backup_root"] == g.DEFAULT_BACKUP_ROOT  # 非字符串回退默认
     assert len(parsed["accounts"]) == 1
     account = parsed["accounts"][0]
     assert account["user"] == ""                              # 非字符串，回落默认
@@ -2886,6 +3145,7 @@ def test_accounts_restore_tolerates_bad_records(app, monkeypatch, tmp_path):
     assert account["port"] == g.DEFAULT_ACCOUNT_PORT          # int 不是 str，回落默认
     assert account["folders"] == ["INBOX"]                    # 只留非空字符串
     assert account["mbox"] is False                           # "yes" 不是 bool，回落默认
+    assert account["backup_root"] == ""                       # 缺失路径留空，不静默套默认
     assert parsed["selected_account"] == "keep"               # 选中的就是留下的那个
 
 
@@ -2899,7 +3159,7 @@ def test_backup_detail_has_no_entry_widgets(app):
     entries = [w for w in walk(app.backup_page) if isinstance(w, tk.Entry)]
     assert entries == [], entries
     assert current_account(app) is not None
-    assert app.card_root_label.cget("text") == app.backup_root_var.get().strip()
+    assert app._card_full["root"] == current_account(app)["backup_root"]
 
     # 卡片不再有密码行（密码只在设置页表单里维护）；SSL 是色块 chip，与端口同排在收件服务器行，
     # 放不下时 _layout_conn_row 把它们挪到第二行（见 test_conn_row_wraps_when_tight）
@@ -2927,7 +3187,7 @@ def test_format_checkboxes_are_per_account(app):
     app._refresh_account_list()
     app._switch_account(second["id"])
     assert app.mbox_var.get() is False and app.eml_var.get() is True   # 新账户默认 mbox 关、eml 开
-    assert app.card_root_label.cget("text") == app.backup_root_var.get().strip()
+    assert app._card_full["root"] == current_account(app)["backup_root"]
 
     app._switch_account(first["id"])
     assert app.mbox_var.get() is True and app.eml_var.get() is False   # 切回来还是它自己的勾选
@@ -3125,7 +3385,6 @@ def test_backup_selected_runs_only_checked_accounts(app, monkeypatch):
     started: list[list[str]] = []
     monkeypatch.setattr(app, "_begin_preflight", started.append)
     monkeypatch.setattr(app, "_account_credentials", lambda account, warn=True: {"server": "s"})
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
     box = FakeBox()
     monkeypatch.setattr(g, "messagebox", box)
 
@@ -3213,6 +3472,467 @@ def test_launch_runs_accounts_concurrently_and_isolates_failures(app, monkeypatc
     app._on_active_set_changed()
 
 
+def test_launch_uses_each_account_path_snapshot(app, monkeypatch):
+    first = g.new_account("D:\\first")
+    first.update({"user": "one@example.com", "server": "imap.example.com", "password": "p"})
+    second = g.new_account("D:\\second")
+    second.update({"user": "two@example.com", "server": "imap.example.com", "password": "p",
+                   "check_previous_root": True, "previous_backup_root": "D:\\old"})
+    app.accounts.extend([first, second])
+    calls = {}
+    previous_calls = {}
+
+    def fake_backup(account, outdir, eq, _log, _stop):
+        calls[account["id"]] = outdir
+        previous_calls[account["id"]] = account["previous_backup_root"]
+        first["backup_root"] = "D:\\changed-during-run"
+        second["previous_backup_root"] = "D:\\changed-old"
+        eq.put(("account_done", account["id"], 0, 0, 0.1, False, 0, 0, 0, 0, 0, 0))
+
+    pending_threads = []
+
+    def deferred_thread(target=None, args=(), **_kwargs):
+        pending_threads.append((target, args))
+        return SimpleNamespace(start=lambda: None)
+
+    monkeypatch.setattr(g.threading, "Thread", deferred_thread)
+    monkeypatch.setattr(app, "_backup_account", fake_backup)
+    app._launch_accounts([first["id"], second["id"]])
+    first["backup_root"] = "D:\\changed-before-worker"
+    second["previous_backup_root"] = "D:\\changed-old-before-worker"
+    for target, args in pending_threads:
+        target(*args)
+    assert calls == {first["id"]: "D:\\first", second["id"]: "D:\\second"}
+    assert previous_calls[second["id"]] == "D:\\old"
+    events = []
+    while not app.events.empty():
+        events.append(app.events.get_nowait())
+    for event in events:
+        app._handle_event(event)
+    app.accounts[:] = [a for a in app.accounts if a["id"] not in {first["id"], second["id"]}]
+    for account in (first, second):
+        app._states.pop(account["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+
+
+def test_workers_write_to_distinct_or_shared_roots_with_email_directories(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("roots", 1)
+    monkeypatch.setattr(g.core, "connect_and_login",
+                        lambda _cfg, _log: UidFetchServer(dict(raw), folders=("INBOX",)))
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    accounts = [_worker_account("distinct-a"), _worker_account("distinct-b")]
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for account, root in zip(accounts, roots, strict=True):
+        app._backup_account(account, str(root), app.events, logging.getLogger("test.roots"),
+                            g.threading.Event())
+    assert (roots[0] / "distinct-a-0@example.com" / "INBOX.mbox").is_file()
+    assert (roots[1] / "distinct-b-0@example.com" / "INBOX.mbox").is_file()
+    assert not (roots[0] / "distinct-b-0@example.com").exists()
+
+    shared = tmp_path / "shared"
+    for account in accounts:
+        app._backup_account(account, str(shared), app.events, logging.getLogger("test.roots"),
+                            g.threading.Event())
+    assert (shared / "distinct-a-0@example.com" / "INBOX.mbox").is_file()
+    assert (shared / "distinct-b-0@example.com" / "INBOX.mbox").is_file()
+
+
+def _previous_root_snapshot(root):
+    return {p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in root.rglob("*")}
+
+
+def _write_previous_eml(root, user, msg_id):
+    folder = root / user / "INBOX"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{msg_id.strip('<>')}.eml").write_bytes(
+        f"From: sender@example.com\r\nMessage-Id: {msg_id}\r\n\r\nbody\r\n".encode())
+
+
+def test_worker_previous_eml_skips_without_fetch_or_old_root_changes(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("oldeml", 2)
+    server = UidFetchServer(dict(raw), sizes={1: 4096, 2: 8192}, folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("oldeml")
+    account.update({"mbox": False, "eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    for mid in _seen:
+        _write_previous_eml(previous, account["user"], mid)
+    before = _previous_root_snapshot(previous)
+    while not app.events.empty():
+        app.events.get_nowait()
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    events = _drain_worker_events(app)
+    assert server.body_fetches == []
+    assert ("folder_size", account["id"], "INBOX", "known", 12288, 0) in events
+    assert any(event[0] == "totals" and event[1:] == (account["id"], 2, 0, 0) for event in events)
+    assert _previous_root_snapshot(previous) == before
+    assert list(current.rglob("*.eml")) == []
+
+
+def test_worker_previous_eml_dual_format_fetches_once_only_writes_current_mbox(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("oldboth", 2)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("oldboth")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    for mid in seen:
+        _write_previous_eml(previous, account["user"], mid)
+    before = _previous_root_snapshot(previous)
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    assert [uid for batch in server.body_fetches for uid in batch] == [1, 2]
+    assert (current / account["user"] / "INBOX.mbox").is_file()
+    assert list(current.rglob("*.eml")) == []
+    assert _previous_root_snapshot(previous) == before
+
+
+def test_folder_list_paints_before_queued_preview_sizes(app, monkeypatch):
+    """Tk yields after the folder-list event, before applying queued size estimates."""
+    account_id = app._selected_account_id
+    account = app._find_account(account_id)
+    test_events = g.queue.Queue()
+    monkeypatch.setattr(app, "events", test_events)
+    monkeypatch.setattr(app.root, "after", lambda *_args: "test-pump")
+    previous_loading_job = app._folder_loading_job
+    app._loading_folder_ids.add(account_id)
+    app._folder_list_loading_ids.add(account_id)
+    test_events.put(("folders_loaded", (account_id, NAMES, app._account_snapshot(account), True)))
+    test_events.put(("folder_preview_size", account_id, "INBOX", "known", 4096))
+    test_events.put(("folder_preview_done", account_id))
+
+    app._pump()
+
+    assert len(app.folder_rows) == len(NAMES)
+    assert account_id not in app._folder_list_loading_ids
+    assert not is_disabled(app.start_btn)
+    assert app._folder_nodes[("INBOX",)]["size_label"].cget("text") == ""
+    assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_LOADING_TEXT
+    app._folder_loading_tick(4)
+    assert app.folder_size_summary.cget("text") == f"云端大小：{g.SPINNER_FRAMES[4]}"
+    assert test_events.qsize() == 2
+
+    app._loading_folder_ids.discard(account_id)
+    app._folder_list_loading_ids.discard(account_id)
+    app._folder_preview_stop_events.pop(account_id, None)
+    app._folder_preview_ignored_ids.discard(account_id)
+    app._state(account_id)["folder_preview_active"] = False
+    app._folder_loading_job = previous_loading_job
+    app._refresh_folder_size_summary(app._state(account_id))
+    while not test_events.empty():
+        test_events.get_nowait()
+
+
+def test_folder_load_previews_remote_sizes_for_all_folders_before_backup(app, monkeypatch):
+    raw, _seen = _fake_mailbox("size-preview", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive", "Broken"),
+                            select_fail_folders=("Broken",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    account = _worker_account("size-preview")
+    account["folders"] = ["INBOX"]
+    app.accounts.append(account)
+    app._refresh_account_list()
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    try:
+        app._loading_folder_ids.add(account["id"])
+        app._folder_worker(account["id"], V, app._account_snapshot(account))
+        events = _drain_worker_events(app)
+        assert ("folder_preview_size", account["id"], "INBOX", "known", 4096) in events
+        assert ("folder_preview_size", account["id"], "Archive", "known", 4096) in events
+        assert ("folder_preview_size", account["id"], "Broken", "unknown", None) in events
+        assert server.header_fetches == [[1], [1]]
+        assert server.body_fetches == []
+
+        loaded = next(index for index, event in enumerate(events) if event[0] == "folders_loaded")
+        for event in events[:loaded + 1]:
+            app._handle_event(event)
+        app._switch_account(account["id"])
+        assert account["id"] in app._loading_folder_ids  # 云端大小仍在后台统计
+        assert account["id"] not in app._folder_list_loading_ids
+        assert app.folder_loading.winfo_manager() == ""
+        assert len(app.folder_rows) == 3
+        assert not is_disabled(app.start_btn)  # 清单已到即可选择并开始备份
+        expected_labels = {"scanning": "统计中…", "known": f"约 {g.core.pretty_byte_count(4096)}",
+                           "unknown": "大小未知"}
+        for event in events[loaded + 1:]:
+            app._handle_event(event)
+            if event[0] == "folder_preview_size":
+                _, _, foldername, status, _ = event
+                label = app._folder_nodes[(foldername,)]["size_label"]
+                assert label.cget("text") == expected_labels[status]
+                assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_LOADING_TEXT
+        assert account["id"] not in app._loading_folder_ids
+        assert not is_disabled(app.start_btn)
+        assert not row_by(app, "Archive")["var"].get()
+        assert not row_by(app, "Broken")["var"].get()
+        assert app._folder_nodes[("Archive",)]["size_label"].cget("text") == (
+            f"约 {g.core.pretty_byte_count(4096)}")
+        assert app._folder_nodes[("Broken",)]["size_label"].cget("text") == "大小未知"
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(4096) in summary
+        assert g.core.pretty_byte_count(8192) not in summary
+        assert "待备份：开始后统计" in summary
+
+        row_by(app, "Archive")["var"].set(True)
+        app._render_folder_checks()
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(8192) in summary
+        assert "待备份：开始后统计" in summary
+
+        row_by(app, "Broken")["var"].set(True)
+        app._render_folder_checks()
+        assert "统计不完整" in app.folder_size_summary.cget("text")
+    finally:
+        if account in app.accounts:
+            app.accounts.remove(account)
+        app._states.pop(account["id"], None)
+        app._refresh_account_list()
+        app._switch_account(app.accounts[0]["id"])
+
+
+def test_folder_preview_stops_after_current_folder_when_backup_starts(app, monkeypatch):
+    """用户开始备份后，预览只收尾当前文件夹，不再扫描剩余文件夹。"""
+    raw, _seen = _fake_mailbox("size-preview-stop", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive"))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    run_scan = g.core.run_with_reconnect
+    stop_event = g.threading.Event()
+    calls = []
+
+    def stop_after_first_folder(*args, **kwargs):
+        result = run_scan(*args, **kwargs)
+        calls.append(True)
+        stop_event.set()
+        return result
+
+    monkeypatch.setattr(g.core, "run_with_reconnect", stop_after_first_folder)
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._folder_worker("preview-stop", V, ("server", "user", "password"), stop_event)
+    events = _drain_worker_events(app)
+
+    assert len(calls) == 1
+    assert len(server.header_fetches) == 1
+    assert server.body_fetches == []
+    assert any(event[0] == "folders_loaded" for event in events)
+    assert any(event[0] == "folder_preview_done" for event in events)
+    assert not any(event[0] == "folder_preview_size" and event[3] == "known" for event in events)
+
+
+def test_backup_start_takes_precedence_over_late_folder_size_preview(app, monkeypatch):
+    """备份开始后停止等待预览；预览迟到事件不得覆盖备份扫描状态。"""
+    monkeypatch.setattr(g, "messagebox", FakeBox())
+    account = g.new_account()
+    account.update({"name": "预览中开始", "user": "preview-start@example.com",
+                    "server": "imap.example.com", "folders": ["INBOX"]})
+    app.accounts.append(account)
+    app._refresh_account_list()
+    account_id = account["id"]
+    app._on_folders_loaded(account_id, NAMES, app._account_snapshot(account))
+    state = app._state(account_id)
+    row = next(row for row in state["folder_rows"] if row["foldername"] == "INBOX")
+    archive_row = next(row for row in state["folder_rows"] if row["foldername"] == "Archive/2024")
+    app._loading_folder_ids.add(account_id)
+    stop_event = g.threading.Event()
+    app._folder_preview_stop_events[account_id] = stop_event
+
+    try:
+        app.events.put(("account_begin", account_id))
+        app.events.put(("folder_preview_size", account_id, "INBOX", "known", 4096))
+        pump(app)
+
+        assert stop_event.is_set()
+        assert row["size_status"] == "scanning"
+        assert row["pending_size_status"] == "scanning"
+        assert archive_row["size_status"] is None
+
+        app.events.put(("folder_preview_done", account_id))
+        pump(app)
+        assert account_id not in app._loading_folder_ids
+        assert account_id not in app._folder_preview_ignored_ids
+        assert state["size_scan_complete"] is False
+        assert row["size_status"] == "scanning"
+    finally:
+        if app._is_account_active(account_id):
+            app.events.put(("account_failed", account_id, "test cleanup"))
+            pump(app)
+        app._loading_folder_ids.discard(account_id)
+        app._folder_list_loading_ids.discard(account_id)
+        app._folder_preview_stop_events.pop(account_id, None)
+        app._folder_preview_ignored_ids.discard(account_id)
+        app.accounts.remove(account)
+        app._states.pop(account_id, None)
+        app._refresh_account_list()
+
+
+def test_worker_reports_server_and_pending_sizes_without_extra_body_fetch(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("size-estimate", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("size-estimate")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    _write_previous_eml(previous, account["user"], next(iter(seen)))
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.size-estimate"),
+                        g.threading.Event())
+    events = _drain_worker_events(app)
+    folder_sizes = [event for event in events if event[0] == "folder_size"]
+    assert ("folder_size", account["id"], "INBOX", "scanning", None, None) in folder_sizes
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in folder_sizes
+    assert any(event[0] == "folder_sizes_done" and event[1] == account["id"] for event in events)
+    assert any(event[0] == "totals" and event[1:] == (account["id"], 1, 1, 4096) for event in events)
+    assert [uid for batch in server.body_fetches for uid in batch] == [1]
+
+
+def test_worker_refreshes_folder_estimate_after_uidvalidity_rescan(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("size-rescan", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    original_snapshots = g.core.local_snapshots
+
+    def snapshots(*args, **kwargs):
+        result = original_snapshots(*args, **kwargs)
+        server.uidvalidity = 778
+        server.sizes[1] = 8192
+        return result
+
+    monkeypatch.setattr(g.core, "local_snapshots", snapshots)
+    account = _worker_account("size-rescan")
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(tmp_path / "current"), app.events,
+                        logging.getLogger("test.size-rescan"), g.threading.Event())
+    events = _drain_worker_events(app)
+    folder_sizes = [event for event in events if event[0] == "folder_size"]
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in folder_sizes
+    assert ("folder_size", account["id"], "INBOX", "known", 8192, 8192) in folder_sizes
+    totals = [event for event in events if event[0] == "totals"]
+    assert totals[-1][1:] == (account["id"], 1, 1, 8192)
+    assert [uid for batch in server.body_fetches for uid in batch] == [1]
+
+
+def test_worker_marks_failed_folder_size_unknown(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("size-failure", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive"),
+                            select_fail_folders=("Archive",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    account = _worker_account("size-failure")
+    account["folders"] = ["INBOX", "Archive"]
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(tmp_path / "current"), app.events,
+                        logging.getLogger("test.size-failure"), g.threading.Event())
+    events = _drain_worker_events(app)
+    assert ("folder_size", account["id"], "Archive", "unknown", None, None) in events
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in events
+
+
+def test_worker_reports_current_mbox_recovery_failure(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("recovery", 1)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    account = _worker_account("recovery")
+    target = tmp_path / account["user"] / "INBOX.mbox"
+    target.parent.mkdir()
+    record = g.core._mbox_pending_path(tmp_path, target)
+    record.parent.mkdir()
+    record.write_bytes(b"ambiguous record\n")
+    _drain_worker_events(app)
+
+    app._backup_account_thread(account, str(tmp_path), app.events, logging.getLogger("test.recovery"),
+                               g.threading.Event())
+    (failure,) = [event for event in _drain_worker_events(app) if event[0] == "account_failed"]
+    assert failure[1] == account["id"] and str(target) in failure[2] and "invalid append record" in failure[2]
+    assert server.body_fetches == [] and record.read_bytes() == b"ambiguous record\n" and not target.exists()
+
+
+def test_worker_unreadable_previous_root_fails_before_connect(app, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(g.core, "connect_and_login",
+                        lambda _cfg, _log: calls.append(1) or UidFetchServer({}, folders=("INBOX",)))
+    account = _worker_account("offline")
+    account.update({"check_previous_root": True,
+                    "previous_backup_root": str(tmp_path / "missing")})
+    with pytest.raises(OSError, match="旧备份位置不可访问"):
+        app._backup_account(account, str(tmp_path / "current"), app.events,
+                            logging.getLogger("test.previous"), g.threading.Event())
+    assert calls == []
+
+
+def test_worker_previous_folder_read_failure_never_downloads_that_folder(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("badold", 1)
+    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("badold")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    _write_previous_eml(previous, account["user"], next(iter(seen)))
+    original = Path.open
+
+    def denied(self, *args, **kwargs):
+        if self.suffix == ".eml" and previous in self.parents:
+            raise PermissionError("denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied)
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
+                        g.threading.Event())
+    assert server.body_fetches == []
+    assert list(current.rglob("*.eml")) == []
+
+
+def test_launch_missing_account_path_fails_without_default_fallback(app, monkeypatch):
+    account = g.new_account("")
+    account.update({"user": "missing@example.com", "server": "imap.example.com", "password": "p"})
+    app.accounts.append(account)
+    valid = g.new_account("D:\\valid")
+    valid.update({"user": "valid@example.com", "server": "imap.example.com", "password": "p"})
+    app.accounts.append(valid)
+    called = []
+
+    def fake_backup(_account, _root, eq, _log, _stop):
+        called.append(_account["id"])
+        eq.put(("account_done", _account["id"], 0, 0, 0.1, False, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(app, "_backup_account", fake_backup)
+    app._launch_accounts([account["id"], valid["id"]])
+    assert called == [valid["id"]]
+    assert account["id"] not in app._cycle["ids"]
+    assert app._state(account["id"])["run_phase"] == g.PHASE_IDLE
+    events = []
+    while not app.events.empty():
+        events.append(app.events.get_nowait())
+    assert ("account_failed", account["id"], "未设置当前备份位置") in events
+    app.accounts.remove(account)
+    app.accounts.remove(valid)
+    app._states.pop(account["id"], None)
+    app._states.pop(valid["id"], None)
+    app._refresh_account_list()
+    app._render_account_detail()
+
+
 def test_stop_all_does_not_touch_an_unaffected_account(app):
     """右下停止只停选中账户：另一活动账户的信号不被置位、阶段不变。"""
     other = g.new_account()
@@ -3275,6 +3995,18 @@ def test_backup_account_uses_email_for_the_account_directory(app, monkeypatch, t
     assert scanned["dir"] == "a@example.com", scanned
     assert scanned["label"] == "a@example.com/INBOX.mbox", scanned
     assert "工作邮箱" not in str(scanned)
+
+
+def test_backup_account_unusable_current_root_fails_before_connecting(app, monkeypatch, tmp_path):
+    account = _worker_account("unusable-root")
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_bytes(b"file")
+    connected = []
+    monkeypatch.setattr(g.core, "connect_and_login", lambda *a: connected.append(a))
+    with pytest.raises(OSError):
+        app._backup_account(account, str(blocked), app.events, logging.getLogger("test"),
+                            g.threading.Event())
+    assert connected == []
 
 
 def test_backup_account_emits_structured_phases_and_byte_counts(app, monkeypatch, tmp_path):
@@ -3391,12 +4123,12 @@ def test_backup_account_reports_fetch_failure_buckets(app, monkeypatch, tmp_path
             progress.fetch_failed += 2
             progress.fetch_failed_no_bad += 1
             progress.fetch_failed_timeout += 1
-            _k["on_batch"](None)
+            _k["on_fetch"](0.0)
         else:
             progress.fetch_failed += 1
             progress.fetch_failed_malformed += 1
-            _k["on_batch"](None)
-            raise g.core.FolderFetchError("every UID in a FETCH batch was rejected by the server")
+            _k["on_fetch"](0.0)
+            raise g.core.FolderFetchError("UIDVALIDITY changed twice during one folder run")
 
     monkeypatch.setattr(g.core, "download_messages", fake_download)
 
@@ -3587,6 +4319,11 @@ def test_uidvalidity_rescan_keeps_completed_bytes_in_the_eta_baseline(app, monke
     assert [event[2:] for event in events if event[0] == "totals"] == [
         (2, 2, 100),
         (2, 1, 100),
+    ], events
+    assert [event[2:] for event in events if event[0] == "folder_size"
+            and event[3] == "known"] == [
+        ("INBOX", "known", 100, 100),
+        ("INBOX", "known", 100, 60),
     ], events
     assert [event[3] for event in events if event[0] == "message"] == [40, 60], events
     assert [event for event in events if event[0] == "account_failed"] == [], events
@@ -3826,15 +4563,20 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
     stalled: list[str] = []
     probe = _InFlightProbe()
 
+    first_seen: set[str] = set()
+
     def hook_for(user: str):
         def hook(_server, _uids):
+            if user in first_seen:             # 只有每条连接的第一封在栅栏会合，之后的请求直接放行
+                return
+            first_seen.add(user)
             try:
                 all_fetching.wait(timeout=10)
             except g.threading.BrokenBarrierError as exc:
                 broken.append(exc)
                 return
             if user == target["user"]:
-                stop_target.set()   # 正文已取回、写盘前看到停止：这一批整批丢弃（规格 §5.5）
+                stop_target.set()   # 正文已取回、写盘前看到停止：这一封丢弃（规格 §5.5）
                 stop_fired.set()
             elif not stop_fired.wait(timeout=10):
                 stalled.append(user)
@@ -3860,7 +4602,7 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
     assert set(done) == {account["id"] for account in accounts}, done
     event = done[target["id"]]
     assert event[5] is True, event          # 停止优先，不判失败
-    assert event[2] == 0, event             # 在途批被丢弃，一封都没写
+    assert event[2] == 0, event             # 在途的那一封被丢弃，一封都没写
     for account in others:
         event = done[account["id"]]
         assert event[5] is False, (account["id"], event)   # 停止信号没有外溢
@@ -3872,7 +4614,7 @@ def test_stopping_one_concurrent_account_leaves_the_others_running(app, monkeypa
 def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp_path):
     """G 组：6 个账户并发时 A 断线重连；其余 5 个在重连期间跑完，阶段与计数和干净跑法一致。"""
     _drain_worker_events(app)
-    raws_a = _fake_mailbox("ra", 66)[0]      # 64 + 2 两批，断线发生在第二批
+    raws_a = _fake_mailbox("ra", 66)[0]      # 断线发生在第 2 封的正文请求上
     raws_b = _fake_mailbox("rb", 10)[0]
     a = _worker_account("ga")
     b_accounts = [_worker_account("gb", i) for i in range(5)]
@@ -3886,8 +4628,8 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
     b_ids = {account["user"]: account["id"] for account in b_accounts}
     probe = _InFlightProbe()
 
-    def drop_second_batch(_server, uids):
-        # 第一批 64 封已落盘，第二批取回前断线：重连后只该补后两封（written 续跑）
+    def drop_second_body(_server, uids):
+        # 第 1 封已落盘，第 2 封取回前断线：重连后只该补后 65 封（written 续跑）
         a_batches.append(list(uids))
         if len(a_batches) == 2:
             raise imaplib.IMAP4.abort("socket error: EOF")
@@ -3899,7 +4641,7 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
 
     def connect(cfg, _log):
         if cfg.user == a["user"]:
-            server = UidFetchServer(dict(raws_a), folders=("INBOX",), body_hook=drop_second_batch)
+            server = UidFetchServer(dict(raws_a), folders=("INBOX",), body_hook=drop_second_body)
             if a_servers:
                 a_in_reconnect.set()
                 # A 的重连拨号必须等 5 个账户都跑完：B 若被 A 的重连挡住，这里会等到超时
@@ -3963,8 +4705,8 @@ def test_reconnect_of_one_account_does_not_hold_up_another(app, monkeypatch, tmp
 
     assert a_waited == [True], a_waited       # A 的重连拨号确实等到了「5 个 B 都已跑完」
     assert len(a_servers) == 2, a_servers     # 断一次、重连一次
-    assert a_servers[0].body_fetches == [list(range(1, 65)), [65, 66]], a_servers[0].body_fetches
-    assert a_servers[1].body_fetches == [[65, 66]], a_servers[1].body_fetches   # 只补没写完的两封
+    assert a_servers[0].body_fetches == [[1], [2]], a_servers[0].body_fetches
+    assert a_servers[1].body_fetches == [[uid] for uid in range(2, 67)], a_servers[1].body_fetches   # 只补没写完的 65 封
     assert done[a["id"]][2] == 66 and done[a["id"]][5] is False, done[a["id"]]
     assert done[a["id"]][7:12] == (0, 0, 0, 0, 0), done[a["id"]]
     mbox = g.core.mailbox.mbox(tmp_path / a["id"] / a["user"] / "INBOX.mbox")
@@ -4470,7 +5212,7 @@ def test_refresh_button_reloads_folders(app, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     state["snapshot"] = app._account_snapshot(account)
     state["password_prompted"] = state["snapshot"]
 
@@ -4478,7 +5220,7 @@ def test_refresh_button_reloads_folders(app, monkeypatch):
     assert calls == [account["id"]]
     assert state["snapshot"] is None
     assert state["password_prompted"] is None
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     # 还原快照：后续用例切回该账户时按快照去重，不会原地起一次多余的重拉
     state["snapshot"] = app._account_snapshot(account)
@@ -4495,7 +5237,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: loads.append(a[0]))
     monkeypatch.setattr(app, "_ask_password", lambda aid: prompts.append(aid) or answers.pop(0))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     state["folder_rows"] = []
     app.folder_rows = []      # 树上没内容才显示提示（失败提示不叠在已加载的树上）
@@ -4511,7 +5253,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 在失败当刻，殊途同归弹一次）；同快照不重复弹
     answers.append(None)
     app._on_refresh_folders()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._on_folder_load_failed(account["id"], "IMAP authentication failed: bad credentials")
     app.root.update()
     assert prompts == [account["id"]]
@@ -4528,7 +5270,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 手动刷新清掉记忆：失败后又弹
     answers.append(None)
     app._on_refresh_folders()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._on_folder_load_failed(account["id"], "IMAP authentication failed: bad credentials")
     app.root.update()
     assert prompts == [account["id"], account["id"]]
@@ -4536,7 +5278,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 补录拿到密码 → 自动强制重拉（勾了保存就落密文）
     answers.append(("new-pass", True))
     loads.clear()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._ask_folder_password(account["id"])
     assert loads == [account["id"]]
     if DPAPI_OK:
@@ -4548,7 +5290,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     answers.append(None)
     cipher = current_account(app).pop("password_dpapi", None)
     app._run_passwords.pop(account["id"], None)
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     state["snapshot"] = None
     state["password_prompted"] = None
@@ -4629,26 +5371,30 @@ def titled_toplevel(app, title):
 
 
 def test_folder_loading_shows_spinner_and_hides_tree(app, monkeypatch):
-    """加载态（Q2/Q3/Q4）：拉取清单期间树区盖上旋转 spinner、⟳ 禁用；加载完恢复。"""
+    """拉取文件夹清单期间显示 spinner；清单到达后恢复树和开始按钮。"""
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: None)   # 不投事件：加载态停留
     account = current_account(app)
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._state(account["id"])["snapshot"] = None
 
     app._maybe_load_folders(account["id"])
     assert account["id"] in app._loading_folder_ids
+    assert account["id"] in app._folder_list_loading_ids
     assert app.folder_loading.winfo_manager() == "grid"
-    assert app.folder_canvas.winfo_manager() == "grid"   # 树还在，只是被动画层盖住（不可交互）
+    assert app.folder_canvas.winfo_manager() == "grid"   # 清单尚未到达，树还被动画层覆盖
+    assert is_disabled(app.start_btn)   # 清单尚未到达时不能开始备份
     text = str(app.folder_loading_label.cget("text"))
     assert text.startswith(tuple(g.SPINNER_FRAMES)) and text.endswith(g.FOLDER_LOADING_TEXT), text
     assert is_disabled(app.reload_btn)
 
     load_folders(app, NAMES)   # folders_loaded：树回、动画层收、⟳ 恢复
     assert app.folder_loading.winfo_manager() == ""
+    assert account["id"] not in app._folder_list_loading_ids
     assert not is_disabled(app.reload_btn)
+    assert not is_disabled(app.start_btn)
     assert len(app.folder_rows) == 6
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
 
 def test_folder_loading_follows_the_selected_account(app, monkeypatch):
@@ -4660,7 +5406,9 @@ def test_folder_loading_follows_the_selected_account(app, monkeypatch):
     app.accounts.append(second)
     app._refresh_account_list()
     app._loading_folder_ids.clear()
-    app._loading_folder_ids.add(first["id"])   # A 在拉取
+    app._folder_list_loading_ids.clear()
+    app._loading_folder_ids.add(first["id"])
+    app._folder_list_loading_ids.add(first["id"])  # A 正在拉取文件夹清单
     try:
         app._switch_account(first["id"])
         assert app.folder_loading.winfo_manager() == "grid"
@@ -4673,6 +5421,7 @@ def test_folder_loading_follows_the_selected_account(app, monkeypatch):
         assert app.folder_loading.winfo_manager() == "grid"
     finally:
         app._loading_folder_ids.clear()
+        app._folder_list_loading_ids.clear()
         app._sync_folder_loading_view()
         app.accounts.remove(second)
         app._states.pop(second["id"], None)
@@ -4737,13 +5486,29 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     def drive():
         dialog = titled_toplevel(app, g.NEW_ACCOUNT_DLG_TITLE)
         entries = [w for w in descendants(dialog) if isinstance(w, tk.Entry)]
-        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码
+        seen["entry_count"] = len(entries)   # 名称/邮箱/服务器/端口/密码/当前备份位置/旧备份位置
+        seen["default_root"] = entries[5].get()
+        seen["previous_initially_disabled"] = is_disabled(entries[6])
+        previous_browse = next(w for w in entries[6].master.winfo_children() if isinstance(w, ttk.Button))
+        seen["previous_browse_initially_disabled"] = is_disabled(previous_browse)
+        check_previous = next(w for w in descendants(dialog) if isinstance(w, tk.Checkbutton)
+                              and "检查旧备份位置" in str(w.cget("text")))
+        previous_hint = next(w for w in descendants(dialog) if isinstance(w, tk.Label)
+                             and "上一层" in str(w.cget("text")))
+        seen["previous_hint"] = str(previous_hint.cget("text"))
+        check_previous.invoke()
+        seen["previous_enabled_after_check"] = not (
+            is_disabled(entries[6]) or is_disabled(previous_browse))
+        check_previous.invoke()
         save = next(w for w in descendants(dialog)
                     if isinstance(w, ttk.Button) and str(w.cget("text")) == "保存")
         cancel = next(w for w in descendants(dialog)
                       if isinstance(w, ttk.Button) and str(w.cget("text")) == g.CANCEL_BTN_TEXT)
         status = next(w for w in save.master.master.winfo_children() if isinstance(w, tk.Label))
         app.root.update()
+        seen["hint_fits"] = (previous_hint.winfo_width() > 1
+                             and int(previous_hint.cget("wraplength")) == previous_hint.winfo_width()
+                             and previous_hint.winfo_reqwidth() <= previous_hint.winfo_width())
         seen["equal_width"] = abs(save.winfo_width() - cancel.winfo_width()) <= 2   # messagebox 口径（Q4）
         seen["gap"] = cancel.winfo_rootx() - (save.winfo_rootx() + save.winfo_width())
         seen["focus_is_save"] = button_focus_requests[-1:] == [save]   # 校验请求，不赌前台归属
@@ -4761,7 +5526,12 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
 
     app.root.after(0, drive)
     app._on_account_add()
-    assert seen["entry_count"] == 5, seen
+    assert seen["entry_count"] == 7, seen
+    assert seen["default_root"] == app.backup_root_var.get()
+    assert seen["previous_initially_disabled"] and seen["previous_browse_initially_disabled"]
+    assert seen["previous_enabled_after_check"]
+    assert "上一层" in seen["previous_hint"] and "不要选择账号文件夹本身" in seen["previous_hint"]
+    assert seen["hint_fits"]
     assert seen["equal_width"] and seen["gap"] == g.BTN_GAP, seen   # messagebox 口径（Q4）
     assert seen["focus_is_save"] is True                            # 默认按钮 = 保存（Q6/Q9）
     assert seen["fail_text"] == g.SAVE_STATUS_FAIL_PREFIX + "请填写邮箱地址。"
@@ -4769,6 +5539,9 @@ def test_new_account_dialog_creates_account_only_on_save(app, monkeypatch, reque
     assert seen["ok_text"] == g.SAVE_STATUS_OK_TEXT and seen["ok_fg"] == g.STATUS_OK_FG
     account = current_account(app)
     assert account["name"] == "弹窗账户" and account["user"] == "popup@example.com"
+    assert account["backup_root"] == app.backup_root_var.get()
+    assert account["check_previous_root"] is False
+    assert account["previous_backup_root"] == ""
     assert account["id"] == app._editing_account_id   # 进列表并选中（Q13）
     assert loaded and loaded[-1] == account["id"]
 
@@ -4874,16 +5647,27 @@ def test_account_row_status_icons_follow_phases_and_ttl(app, monkeypatch):
     app._clear_result_icon(aid, stamp)
     assert icon_is(app.row_icon_blank) and state["result"] is None
 
-    # 正常完成：绿勾 + 60s 冷却窗（同一常量）；到期清回空白
+    # 正常完成：绿勾显示 60 秒；在 Tk 定时器边界快进到期，无需等待。
+    scheduled = {}
+    after = app.root.after
+
+    def record_after(delay, callback):
+        job = after(delay, callback)
+        scheduled[job] = (delay, callback)
+        return job
+
     state["run_phase"] = g.PHASE_BACKING
-    app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.root, "after", record_after)
+        app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
     assert icon_is(app.row_done_icon) and state["result"][0] == "done"
-    assert app._in_done_cooldown(app._find_account(aid))
-    state["result_at"] = time.monotonic() - (g.DONE_COOLDOWN_S + 1)
-    assert not app._in_done_cooldown(app._find_account(aid))
-    app._clear_result_icon(aid, state["result_at"] - 1)  # 旧戳：空转不清
+    job = state["icon_job"]
+    delay, expire = scheduled[job]
+    assert delay == 60_000
+    app.root.after_cancel(job)
+    app._clear_result_icon(aid, state["result_at"] - 1)  # 旧回调不得清掉新图标
     assert icon_is(app.row_done_icon)
-    app._clear_result_icon(aid, app._state(aid)["result_at"])
+    expire()
     assert icon_is(app.row_icon_blank)
 
     # 失败：红叉常驻到下次启动；脱钩立即清
@@ -4898,60 +5682,87 @@ def test_account_row_status_icons_follow_phases_and_ttl(app, monkeypatch):
     set_phase(app, aid, g.PHASE_IDLE)
 
 
-def test_done_cooldown_skips_batch_but_not_single_start(app, monkeypatch):
-    """完成冷却：批量入口跳过该账户并提示，到期后纳入；右下「开始备份」始终绕过冷却。"""
-    aid = app._selected_account_id
-    started: list[list[str]] = []
-    monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
+def test_manual_start_requires_the_account_current_root(app, monkeypatch):
+    account = current_account(app)
+    original = account["backup_root"]
+    started = []
+    monkeypatch.setattr(app, "_begin_preflight", started.append)
     box = FakeBox()
     monkeypatch.setattr(g, "messagebox", box)
-    state = app._state(aid)
-
-    state["run_phase"] = g.PHASE_BACKING
-    app._on_account_done(aid, 3, 0, 2.0, False, 3, 0, 0, 0, 0, 0)
-    app._on_start_selected()
-    assert started == []                                   # 冷却中：不进预检
-    assert box.warnings and box.warnings[-1][0] == g.COOLING_WARN_TITLE
-
-    state["result_at"] = time.monotonic() - (g.DONE_COOLDOWN_S + 1)
-    app._on_start_selected()
-    assert started == [[aid]]                              # 冷却过：纳入
-
-    state["result_at"] = time.monotonic()                  # 重新进窗
-    started.clear()
-    app._on_start()                                        # 右下入口绕过冷却
-    assert started == [[aid]]
-
-    state["result"] = None
-    state["result_at"] = None
-    app._apply_account_icon(aid)
-    set_phase(app, aid, g.PHASE_IDLE)
+    try:
+        account["backup_root"] = ""
+        app._on_start()
+        assert started == [] and box.warnings
+        assert "当前备份位置" in box.warnings[-1][1]
+    finally:
+        account["backup_root"] = original
 
 
-def test_backup_selected_appends_only_the_new_account_while_others_run(app, monkeypatch):
+@pytest.mark.parametrize("button_attr", ["backup_selected_btn", "start_btn"])
+@pytest.mark.parametrize(("fetch_failed", "icon_attr"), [(0, "row_done_icon"), (1, "row_partial_icon")], ids=["done", "partial"])
+def test_finished_account_can_restart_immediately(app, monkeypatch, tmp_path, button_attr, fetch_failed, icon_attr):
+    """完成或部分完成的图标还在时，两个手动入口都能立即跑完一次增量检查。"""
+    account = current_account(app)
+    aid = account["id"]
+    monkeypatch.setitem(account, "backup_root", str(tmp_path / "backup"))
+    monkeypatch.setitem(account, "check_previous_root", False)
+    monkeypatch.setitem(app._run_passwords, aid, V["password"])
+    load_folders(app, NAMES)
+    box = FakeBox()
+    monkeypatch.setattr(g, "messagebox", box)
+    monkeypatch.setattr(g.threading, "Thread", sync_thread)
+    connected: list[str] = []
+
+    def connect(cfg, _log):
+        connected.append(cfg.user)
+        return UidFetchServer({})
+
+    monkeypatch.setattr(g.core, "connect_and_login", connect)
+    try:
+        set_phase(app, aid, g.PHASE_BACKING)
+        app.events.put(("account_done", aid, 3, 0, 2.0, False, 3 + fetch_failed, fetch_failed, fetch_failed, 0, 0, 0))
+        pump(app)
+        assert image_name(app._account_rows[aid]["icon"]) == str(getattr(app, icon_attr))
+        getattr(app, button_attr).invoke()
+        pump(app)
+        assert connected == [account["user"], account["user"]]  # 一次预检、一次备份
+        assert app.status_var.get() == "已是最新，无待备份邮件"
+        assert not box.warnings
+    finally:
+        app._cancel_preflight()
+        pump(app)
+        check = app._account_rows[aid]["check"]
+        check.invoke()  # 清掉本用例的终态图标与定时回调
+        check.invoke()
+
+
+@pytest.mark.parametrize("phase", [g.PHASE_CONNECTING, g.PHASE_SCANNING, g.PHASE_BACKING, g.PHASE_STOPPING])
+def test_backup_selected_appends_only_the_new_account_while_others_run(app, monkeypatch, phase):
     """已有账户在跑时再点「备份所选」：只启动勾着、空闲的新账户，在跑的不受影响。"""
     first = current_account(app)
     second = g.new_account()
     second.update({"name": "后来者", "user": "later@example.com", "server": "imap.example.com"})
-    app.accounts.append(second)
-    app._refresh_account_list()
-    app._switch_account(first["id"])
-
     started: list[list[str]] = []
-    monkeypatch.setattr(app, "_begin_preflight", lambda ids: started.append(list(ids)))
+    monkeypatch.setattr(app, "_begin_preflight", started.append)
     monkeypatch.setattr(app, "_account_credentials", lambda account, warn=True: {"server": "s"})
-    monkeypatch.setattr(app, "_backup_root_ready", lambda: True)
+    box = FakeBox()
+    monkeypatch.setattr(g, "messagebox", box)
 
-    set_phase(app, first["id"], g.PHASE_BACKING)
-    app._on_start_selected()
-    assert started == [[second["id"]]], started
-
-    set_phase(app, first["id"], g.PHASE_IDLE)
-    app.accounts.remove(second)
-    app._states.pop(second["id"], None)
-    app._refresh_account_list()
-    app._render_account_detail()
+    app.accounts.append(second)
+    try:
+        app._refresh_account_list()
+        app._switch_account(first["id"])
+        set_phase(app, first["id"], phase)
+        app.backup_selected_btn.invoke()
+        app.start_btn.invoke()
+        assert started == [[second["id"]]]
+        assert not box.warnings
+    finally:
+        set_phase(app, first["id"], g.PHASE_IDLE)
+        app.accounts.remove(second)
+        app._states.pop(second["id"], None)
+        app._refresh_account_list()
+        app._render_account_detail()
 
 
 def test_run_controls_follow_the_selected_account(app):
@@ -5134,13 +5945,14 @@ def test_switching_accounts_triggers_a_silent_load(app, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
     second = g.new_account()
     second.update({"name": "惰性账户", "user": "lazy@example.com", "server": "imap.example.com"})
     app.accounts.append(second)
     app._run_passwords[second["id"]] = "p"   # 会话内临时密码口径，免依赖本机 DPAPI
     app._refresh_account_list()
+    clear_folder_load_state(app)
     try:
         app._switch_account(second["id"])    # 从未拉过 → 触发一次静默加载
         assert calls == [second["id"]], calls
@@ -5149,7 +5961,7 @@ def test_switching_accounts_triggers_a_silent_load(app, monkeypatch):
         app._switch_account(first["id"])     # 快照命中 → 不重复起线程
         assert calls == [second["id"]], calls
     finally:
-        app._loading_folder_ids.clear()
+        clear_folder_load_state(app)
         app._interactive_folder_loads.discard(second["id"])
         app._run_passwords.pop(second["id"], None)
         app.accounts.remove(second)
@@ -5246,7 +6058,8 @@ def _diag_account(app, tag: str, **extra) -> dict:
     """登记一个最小账户（只备份 INBOX 到 mbox），显示名刻意不同于邮箱地址。"""
     account = {"id": f"acc-diag-{tag}", "name": f"名称-{tag}", "user": f"{tag}@example.com",
                "server": "imap.example.com", "ssl": True, "port": "993", "password": "p",
-               "folders": ["INBOX"], "mbox": True, "eml": False}
+               "folders": ["INBOX"], "mbox": True, "eml": False,
+               "backup_root": g.DEFAULT_BACKUP_ROOT}
     account.update(extra)
     app.accounts.append(account)
     app._state(account["id"])
@@ -5475,7 +6288,7 @@ def test_sample_rates_match_the_second_line_and_exist_only_while_downloading(app
 
 
 def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_clock, monkeypatch, tmp_path):
-    """失败计数、重连、批次、索引与远端扫描耗时都来自 worker 发布的快照，且与备份结果一致。"""
+    """失败计数、重连、在途请求、索引与远端扫描耗时都来自 worker 发布的快照，且与备份结果一致。"""
     raws = _fake_mailbox("w", 4)[0]
     dropped = []
 
@@ -5506,7 +6319,7 @@ def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_cl
             end["folder_failures"]) == (1, 1, 0, 0, 0, 0)
     assert (end["reconnect_attempts"], end["reconnect_successes"], end["reconnect_exhausted"],
             end["uidvalidity_changes"], end["reconnect_reason"]) == (1, 1, False, 0, "abort")
-    assert (end["batch_msgs"], end["batch_bytes"]) == (4, sum(len(raw) for raw in raws.values()))
+    assert (end["inflight_bytes"], end["inflight_elapsed_s"]) == (None, None)   # 收尾时没有请求在途
     assert end["fetch_ms_avg"] is not None and end["fetch_ms_p95"] is not None
     assert (end["index_hits"], end["index_misses"], end["index_disabled"]) == (0, 1, False)
     assert isinstance(end["scan_local_ms"], int) and end["scan_local_ms"] >= 0
@@ -5516,21 +6329,22 @@ def test_account_end_carries_the_workers_final_statistics(app, diag_env, diag_cl
 
 def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app, diag_env, diag_clock,
                                                                               monkeypatch, tmp_path):
-    """真线程 worker 卡在第 2 批正文请求上：主线程的 sample 读到第 1 批完成后的进度、批次与速率。"""
-    raws = _fake_mailbox("live", 68)[0]                          # 第 1 批 64 封，第 2 批 4 封
+    """真线程 worker 卡在第 5 封正文请求上：主线程的 sample 读到前 4 封写完后的进度、在途请求与速率。"""
+    raws = _fake_mailbox("live", 68)[0]
     gates = [(g.threading.Event(), g.threading.Event()) for _ in range(2)]   # (已到达, 放行)
+    hold_from = 3                            # 前 3 封直接写完（速率至少要 3 个样本），卡住第 4、5 封的请求
     requests: list[list[int]] = []
 
-    def hold_each_batch(_server, uids):
+    def hold_the_fourth_and_fifth_fetches(_server, uids):
         index = len(requests)
         requests.append(list(uids))
-        if index < len(gates):
-            reached, go = gates[index]
+        if hold_from <= index < hold_from + len(gates):
+            reached, go = gates[index - hold_from]
             reached.set()
             assert go.wait(10)
 
     monkeypatch.setattr(g.core, "connect_and_login",
-                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_each_batch))
+                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_fourth_and_fifth_fetches))
     account = _diag_account(app, "live")
     app._cycle["t0"] = diag_clock.now
     app.events.put(("account_begin", account["id"]))
@@ -5539,9 +6353,9 @@ def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app
     thread.start()
     try:
         assert gates[0][0].wait(10)
-        pump(app)                                                # t=1000：连接/扫描/下载阶段与 totals
+        pump(app)                                                # t=1000：连接/扫描/下载阶段、totals 与前 3 封
         diag_clock.now = 1005.0
-        gates[0][1].set()                                        # 第 1 批在 t=1005 完成
+        gates[0][1].set()                                        # 第 4 封在 t=1005 完成
         assert gates[1][0].wait(10)
         pump(app)
         diag_clock.now = 1010.0
@@ -5553,34 +6367,35 @@ def test_a_sample_taken_mid_download_reads_what_the_running_worker_published(app
         thread.join(10)
     assert not thread.is_alive()
 
-    first_batch = sum(len(raws[uid]) for uid in range(1, 65))
+    total_bytes = sum(len(raw) for raw in raws.values())
+    done_bytes = sum(len(raws[uid]) for uid in range(1, 5))
     assert (sample["phase"], sample["folder"], sample["account"]) == ("download", "INBOX", "live@example.com")
-    assert (sample["done_msgs"], sample["done_bytes"]) == (64, first_batch)
-    assert (sample["pending_msgs"], sample["pending_bytes"]) == (68, sum(len(raw) for raw in raws.values()))
-    assert (sample["batch_msgs"], sample["batch_bytes"]) == (64, first_batch)
+    assert (sample["done_msgs"], sample["done_bytes"]) == (4, done_bytes)
+    assert (sample["pending_msgs"], sample["pending_bytes"]) == (68, total_bytes)
+    assert sample["inflight_bytes"] == len(raws[5]) and sample["inflight_elapsed_s"] is not None
     assert sample["fetch_ms_avg"] is not None and sample["fetch_ms_p95"] is not None
-    assert sample["rate_msgs_per_min"] == pytest.approx(768.0)    # 64 封 / 5 秒
-    assert sample["rate_bytes_per_s"] == pytest.approx(first_batch / 5, abs=0.1)
-    assert sample["eta_s"] is None                               # 距首封完成不足 10 秒
+    assert sample["rate_msgs_per_min"] == pytest.approx(24.0)        # 4 封 / 10 秒
+    assert sample["rate_bytes_per_s"] == pytest.approx(done_bytes / 10, abs=0.1)
+    assert sample["eta_s"] == pytest.approx((total_bytes - done_bytes) / (done_bytes / 10), rel=1e-3)
     pump(app, 5)
     (end,) = _diag_rows(diag_env, "account_end")
-    assert (end["result"], end["done_msgs"], end["batch_msgs"]) == ("completed", 68, 4)
+    assert (end["result"], end["done_msgs"], end["inflight_bytes"]) == ("completed", 68, None)
 
 
-def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_clock, monkeypatch, tmp_path):
-    """真线程 worker 卡在第 2 批正文请求里跨过一个采样窗：连续两条 sample 都在途批次给值。"""
-    raws = _fake_mailbox("stall", 68)[0]                       # 第 1 批 64 封，第 2 批 4 封
+def test_a_fetch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_clock, monkeypatch, tmp_path):
+    """真线程 worker 卡在第 2 封正文请求里跨过一个采样窗：连续两条 sample 都有在途请求的读数。"""
+    raws = _fake_mailbox("stall", 68)[0]
     reached, go = g.threading.Event(), g.threading.Event()
     requests: list[list[int]] = []
 
-    def hold_the_second_batch(_server, uids):
+    def hold_the_second_fetch(_server, uids):
         requests.append(list(uids))
         if len(requests) > 1:
             reached.set()
             assert go.wait(10)
 
     monkeypatch.setattr(g.core, "connect_and_login",
-                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_second_batch))
+                        lambda _cfg, _log: UidFetchServer(raws, body_hook=hold_the_second_fetch))
     account = _diag_account(app, "stall")
     app._cycle["t0"] = diag_clock.now
     app.events.put(("account_begin", account["id"]))
@@ -5589,7 +6404,7 @@ def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_cloc
     thread.start()
     try:
         assert reached.wait(10)
-        pump(app, 5)                                           # 第 1 批的阶段与 64 封：都在 fake t=1000
+        pump(app, 5)                                           # 第 1 封写完后的阶段与计数：都在 fake t=1000
         diag_clock.now = 1010.0
         _diag_tick(app)
         diag_clock.now = 1020.0
@@ -5600,97 +6415,45 @@ def test_a_batch_stuck_in_flight_keeps_reporting_itself(app, diag_env, diag_cloc
         thread.join(10)
     assert not thread.is_alive()
 
-    second_batch = sum(len(raws[uid]) for uid in range(65, 69))
-    assert [row["inflight_msgs"] for row in samples] == [4, 4], samples
-    assert [row["inflight_bytes"] for row in samples] == [second_batch, second_batch], samples
+    assert [row["inflight_bytes"] for row in samples] == [len(raws[2])] * 2, samples
     # 已等时长只比增量：started_at 出自核心的真实单调钟，采样用的是测试假钟，两者绝对值不可比
     waits = [row["inflight_elapsed_s"] for row in samples]
     assert waits[0] is not None and waits[1] - waits[0] == pytest.approx(10.0, abs=0.1), samples
-    assert samples[0]["fetch_ms_avg"] is not None                 # 第 1 批还在 10 秒窗内
+    assert samples[0]["fetch_ms_avg"] is not None                 # 第 1 封还在 10 秒窗内
     assert samples[1]["fetch_ms_avg"] is None                     # 出窗后只有在途字段能说明请求还没答完
-    assert samples[-1]["batch_msgs"] == 64 and samples[-1]["fetch_ms_max"] is not None
+    assert samples[-1]["fetch_ms_max"] is not None
 
 
-def test_a_sample_reports_the_inflight_batch_and_the_longest_batch_of_the_run(app, diag_env, diag_clock):
-    """在途批次取自 worker 发出请求前发布的快照；本账户最长单批跨采样窗累计，还没发出过批次就是 null。"""
+def test_a_sample_reports_the_inflight_fetch_and_the_longest_fetch_of_the_run(app, diag_env, diag_clock):
+    """在途请求取自 worker 发出请求前发布的快照；本账户最长单次取信跨采样窗累计，还没发出过请求就是 null。"""
     account = _diag_account(app, "inflight")
     app._cycle["t0"] = diag_clock.now
     _diag_begin(app, account, "download", "备份 INBOX（若干封）")
     (phase,) = _diag_rows(diag_env, "phase")
-    assert (phase["inflight_msgs"], phase["inflight_bytes"],
-            phase["inflight_elapsed_s"], phase["fetch_ms_max"]) == (None, None, None, None)
+    assert (phase["inflight_bytes"], phase["inflight_elapsed_s"],
+            phase["fetch_ms_max"]) == (None, None, None)
 
-    inflight = g.core.InflightBatch(msgs=9, bytes=12345, started_at=1002.5)
+    inflight = g.core.InflightFetch(bytes=12345, started_at=1002.5)
     app._publish_account_stats(account["id"], g.AccountStats(
-        folder="INBOX", batches=((1004.0, 300.0), (1006.0, 120.0)),
+        folder="INBOX", fetches=((1004.0, 300.0), (1006.0, 120.0)),
         progress=g.core.DownloadProgress(max_fetch_ms=543210.0, inflight=inflight)))
     diag_clock.now = 1010.0
     _diag_tick(app)
 
     (sample,) = _diag_rows(diag_env, "sample")
-    assert (sample["inflight_msgs"], sample["inflight_bytes"]) == (9, 12345)
-    assert sample["inflight_elapsed_s"] == pytest.approx(7.5)
+    assert (sample["inflight_bytes"], sample["inflight_elapsed_s"]) == (12345, pytest.approx(7.5))
     assert sample["fetch_ms_max"] == 543210.0
 
 
-def test_the_process_holds_one_quota_shared_by_every_account(app, monkeypatch, tmp_path):
-    """GUI 每进程创建一个取信额度，传给每个账户的正文下载调用（规格 §5.2.7、ADR 0017）。"""
-    quotas: list[object] = []
-
-    class FakeServer:
-        def __init__(self):
-            self.untagged_responses = {"UIDVALIDITY": [b"777"]}
-
-        def select(self, *_args, **_kwargs):
-            return "OK", b""
-
-        def logout(self):
-            pass
-
-    monkeypatch.setattr(g.core, "connect_and_login", lambda cfg, log: FakeServer())
-    monkeypatch.setattr(g.core, "get_names", lambda *a, **k: [("INBOX", "INBOX.mbox", "INBOX", "INBOX")])
-    monkeypatch.setattr(g.core, "scan_folder", lambda *a, **k: g.core.FolderScan({"<m@x>": (1, 10)}, 777))
-    monkeypatch.setattr(g.core, "scan_file", lambda *a, **k: {})
-    monkeypatch.setattr(g.core, "scan_eml_dir", lambda *a, **k: {})
-    monkeypatch.setattr(g.core, "ensure_basedir", lambda *a, **k: None)
-    monkeypatch.setattr(g.core, "create_folder_structure", lambda *a, **k: None)
-    monkeypatch.setattr(g.core, "download_messages",
-                        lambda _server, _label, *_a, quota=None, **_k: quotas.append(quota))
-
-    for index in (0, 1):
-        account = _worker_account("quota", index)
-        app._backup_account(account, str(tmp_path / account["id"]), app.events,
-                            logging.getLogger("test.quota"), g.threading.Event())
-
-    assert len(quotas) == 2, quotas
-    assert all(isinstance(quota, g.core.FetchQuota) for quota in quotas), quotas
-    assert quotas[0] is quotas[1] is app._fetch_quota
-
-
-def test_a_sample_reports_the_seconds_its_account_waited_for_the_quota(app, diag_env, diag_clock):
-    """额度等待按账户累计进 sample 的 quota_wait_s；开跑时没有任何请求，就是 0。"""
-    account = _diag_account(app, "quota")
-    app._cycle["t0"] = diag_clock.now
-    _diag_begin(app, account, "download", "备份 INBOX（若干封）")
-    app._publish_account_stats(account["id"], g.AccountStats(
-        folder="INBOX", progress=g.core.DownloadProgress(quota_wait_s=1.5)))
-    diag_clock.now = 1010.0
-    _diag_tick(app)
-
-    (sample,) = _diag_rows(diag_env, "sample")
-    assert sample["quota_wait_s"] == 1.5
-    assert _diag_rows(diag_env, "phase")[0]["quota_wait_s"] == 0.0
-
-
-def test_batch_timings_cover_only_the_last_ten_seconds(app, diag_env, diag_clock):
-    """fetch_ms_avg/p95 只统计最近 10 秒完成的批次；窗内没有批次就是 null。"""
+def test_fetch_timings_cover_only_the_last_ten_seconds(app, diag_env, diag_clock):
+    """fetch_ms_avg/p95 只统计最近 10 秒完成的单封取信；窗内没有取信完成就是 null。"""
     account = _diag_account(app, "timing")
     app._cycle["t0"] = diag_clock.now
     _diag_begin(app, account, "download", "备份 INBOX（若干封）")
-    # (完成时刻, 取信耗时 ms)：1000 的那批在 1010 正落在窗口边界上（计入），1020.5 时全部出窗
-    batches = tuple((1000.0 + offset, ms) for offset, ms in ((0.0, 9000.0), (2.0, 100.0), (4.0, 200.0), (6.0, 300.0),
+    # (完成时刻, 取信耗时 ms)：1000 的那封在 1010 正落在窗口边界上（计入），1020.5 时全部出窗
+    fetches = tuple((1000.0 + offset, ms) for offset, ms in ((0.0, 9000.0), (2.0, 100.0), (4.0, 200.0), (6.0, 300.0),
                                                            (8.0, 400.0), (9.0, 500.0)))
-    app._publish_account_stats(account["id"], g.AccountStats(folder="INBOX", batches=batches))
+    app._publish_account_stats(account["id"], g.AccountStats(folder="INBOX", fetches=fetches))
     diag_clock.now = 1010.0
     _diag_tick(app)
     sample = _diag_rows(diag_env, "sample")[-1]
