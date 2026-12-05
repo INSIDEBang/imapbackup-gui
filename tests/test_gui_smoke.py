@@ -166,6 +166,16 @@ def load_folders(app, names, account_id=None):
     pump(app)
 
 
+def clear_folder_load_state(app):
+    """丢弃用例中未完成的合成文件夹加载与预览状态。"""
+    for stop_event in app._folder_preview_stop_events.values():
+        stop_event.set()
+    app._loading_folder_ids.clear()
+    app._folder_list_loading_ids.clear()
+    app._folder_preview_stop_events.clear()
+    app._folder_preview_ignored_ids.clear()
+
+
 def clear_folders(app):
     """把可见账户的文件夹行清空并重画（等价于服务器一个文件夹都没返回）。"""
     state = app._visible_state()
@@ -542,7 +552,9 @@ def test_folder_tree_structure(app):
     assert len(app._folder_nodes[DUP]["rows"]) == 2, len(app._folder_nodes[DUP]["rows"])
     assert row_by(app, DUP_A)["check_btn"] is row_by(app, DUP_B)["check_btn"]
     dup_widgets = app._folder_nodes[DUP]["frame"].winfo_children()[0].winfo_children()
-    assert len(dup_widgets) == 2, len(dup_widgets)
+    assert len(dup_widgets) == 3, len(dup_widgets)
+    assert app._folder_nodes[DUP]["size_label"] in dup_widgets
+    assert row_by(app, DUP_A)["check_btn"] in dup_widgets
     assert app._folder_nodes[DUP]["frame"].master is app._folder_nodes[PARENT]["kids"]
     assert app._folder_nodes[LEAF]["frame"].master is app._folder_nodes[SYNTH]["kids"]
     app.root.update()
@@ -610,7 +622,7 @@ def test_editing_credentials_triggers_a_silent_reload(app, monkeypatch):
     state = app._state(account["id"])
     calls: list[str] = []
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
     # 快照与现值一致 → 不重拉
     state["snapshot"] = app._account_snapshot(account)
@@ -625,7 +637,7 @@ def test_editing_credentials_triggers_a_silent_reload(app, monkeypatch):
     # 进行中不重复起线程
     app._maybe_load_folders(account["id"])
     assert calls == [account["id"]], calls
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     account["server"] = V["server"]
 
 
@@ -737,6 +749,122 @@ def test_totals_message_and_done_events_fill_the_ui(app):
     assert app.backed_count == 1 and "已备份 1 / 23" in app.count_var.get(), app.count_var.get()
     # 第一行插入时收掉空态提示
     assert app.list_ph.winfo_manager() == "", app.list_ph.winfo_manager()
+
+
+def test_folder_size_state_events_render_per_folder_estimates(app):
+    aid = app._selected_account_id
+    load_folders(app, NAMES)
+    try:
+        app.events.put(("folder_size", aid, "INBOX", "scanning", None, None))
+        pump(app)
+        node = app._folder_nodes[("INBOX",)]
+        assert node["size_label"].cget("text") == "统计中…"
+
+        app.events.put(("folder_size", aid, "INBOX", "known", 1536, 512))
+        pump(app)
+        assert node["size_label"].cget("text") == f"约 {g.core.pretty_byte_count(1536)}"
+
+        app.events.put(("folder_size", aid, "INBOX", "unknown", None, None))
+        pump(app)
+        assert node["size_label"].cget("text") == "大小未知"
+    finally:
+        load_folders(app, NAMES)
+
+
+def test_folder_size_summary_uses_selected_folders_and_marks_partial(app):
+    aid = app._selected_account_id
+    load_folders(app, NAMES)
+    try:
+        app._set_all_folders(False)
+        for folder in ("INBOX", "Archive/2024", OTHER):
+            row_by(app, folder)["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("account_begin", aid))
+        for folder, size, pending in (("INBOX", 1536, 512),
+                                      ("Archive/2024", 2048, 0), (OTHER, 4096, 1024)):
+            app.events.put(("folder_size", aid, folder, "known", size, pending))
+        app.events.put(("folder_sizes_done", aid))
+        pump(app)
+
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(1536 + 2048 + 4096) in summary, summary
+        assert g.core.pretty_byte_count(512 + 1024) in summary, summary
+
+        row_by(app, "Archive/2024")["var"].set(False)
+        row_by(app, OTHER)["var"].set(False)
+        app._render_folder_checks()
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(1536) in summary, summary
+        assert g.core.pretty_byte_count(512) in summary, summary
+        assert g.core.pretty_byte_count(1536 + 2048 + 4096) not in summary, summary
+
+        row_by(app, OTHER)["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("folder_size", aid, OTHER, "unknown", None, None))
+        pump(app)
+        assert "统计不完整" in app.folder_size_summary.cget("text")
+    finally:
+        load_folders(app, NAMES)
+
+
+def test_pending_size_estimate_is_invalidated_when_output_format_changes(app):
+    account_id = app._selected_account_id
+    account = current_account(app)
+    old_formats = (bool(account.get("mbox", False)), bool(account.get("eml", True)))
+    old_selected = {row["foldername"] for row in app.folder_rows if row["var"].get()}
+    load_folders(app, NAMES)
+    try:
+        app._set_all_folders(False)
+        row_by(app, "INBOX")["var"].set(True)
+        app._render_folder_checks()
+        app.events.put(("folder_size", account_id, "INBOX", "known", 8192, 2048))
+        app.events.put(("folder_sizes_done", account_id))
+        pump(app)
+        assert g.core.pretty_byte_count(2048) in app.folder_size_summary.cget("text")
+
+        app.mbox_var.set(not app.mbox_var.get())
+        app._on_format_change()
+        summary = app.folder_size_summary.cget("text")
+        assert "待备份：开始后统计" in summary
+        assert g.core.pretty_byte_count(2048) not in summary
+    finally:
+        app.mbox_var.set(old_formats[0])
+        app.eml_var.set(old_formats[1])
+        app._on_format_change()
+        for row in app.folder_rows:
+            row["var"].set(row["foldername"] in old_selected)
+        app._render_folder_checks()
+        load_folders(app, NAMES)
+
+
+def test_folder_size_summary_is_restored_when_switching_accounts(app, monkeypatch):
+    account_id = app._selected_account_id
+    load_folders(app, NAMES)
+    app._set_all_folders(False)
+    row_by(app, "INBOX")["var"].set(True)
+    app._render_folder_checks()
+    app.events.put(("account_begin", account_id))
+    app.events.put(("folder_size", account_id, "INBOX", "known", 3072, 1024))
+    app.events.put(("folder_sizes_done", account_id))
+    pump(app)
+    expected = app.folder_size_summary.cget("text")
+
+    second = g.new_account()
+    second.update({"name": "大小摘要账户", "user": "size-summary@example.com", "server": "imap.example.com"})
+    app.accounts.append(second)
+    app._refresh_account_list()
+    monkeypatch.setattr(app, "_maybe_load_folders", lambda _account_id: None)
+    try:
+        app._switch_account(second["id"])
+        assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_IDLE_TEXT
+        app._switch_account(account_id)
+        assert app.folder_size_summary.cget("text") == expected
+    finally:
+        app.accounts.remove(second)
+        app._states.pop(second["id"], None)
+        app._refresh_account_list()
+        app._switch_account(account_id)
+        load_folders(app, NAMES)
 
 
 def test_message_rows_are_zebra_striped(app):
@@ -3386,7 +3514,7 @@ def _write_previous_eml(root, user, msg_id):
 
 def test_worker_previous_eml_skips_without_fetch_or_old_root_changes(app, monkeypatch, tmp_path):
     raw, _seen = _fake_mailbox("oldeml", 2)
-    server = UidFetchServer(dict(raw), folders=("INBOX",))
+    server = UidFetchServer(dict(raw), sizes={1: 4096, 2: 8192}, folders=("INBOX",))
     monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
     monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
     current, previous = tmp_path / "current", tmp_path / "previous"
@@ -3396,9 +3524,14 @@ def test_worker_previous_eml_skips_without_fetch_or_old_root_changes(app, monkey
     for mid in _seen:
         _write_previous_eml(previous, account["user"], mid)
     before = _previous_root_snapshot(previous)
+    while not app.events.empty():
+        app.events.get_nowait()
     app._backup_account(account, str(current), app.events, logging.getLogger("test.previous"),
                         g.threading.Event())
+    events = _drain_worker_events(app)
     assert server.body_fetches == []
+    assert ("folder_size", account["id"], "INBOX", "known", 12288, 0) in events
+    assert any(event[0] == "totals" and event[1:] == (account["id"], 2, 0, 0) for event in events)
     assert _previous_root_snapshot(previous) == before
     assert list(current.rglob("*.eml")) == []
 
@@ -3421,6 +3554,254 @@ def test_worker_previous_eml_dual_format_fetches_once_only_writes_current_mbox(a
     assert (current / account["user"] / "INBOX.mbox").is_file()
     assert list(current.rglob("*.eml")) == []
     assert _previous_root_snapshot(previous) == before
+
+
+def test_folder_list_paints_before_queued_preview_sizes(app, monkeypatch):
+    """Tk yields after the folder-list event, before applying queued size estimates."""
+    account_id = app._selected_account_id
+    account = app._find_account(account_id)
+    test_events = g.queue.Queue()
+    monkeypatch.setattr(app, "events", test_events)
+    monkeypatch.setattr(app.root, "after", lambda *_args: "test-pump")
+    previous_loading_job = app._folder_loading_job
+    app._loading_folder_ids.add(account_id)
+    app._folder_list_loading_ids.add(account_id)
+    test_events.put(("folders_loaded", (account_id, NAMES, app._account_snapshot(account), True)))
+    test_events.put(("folder_preview_size", account_id, "INBOX", "known", 4096))
+    test_events.put(("folder_preview_done", account_id))
+
+    app._pump()
+
+    assert len(app.folder_rows) == len(NAMES)
+    assert account_id not in app._folder_list_loading_ids
+    assert not is_disabled(app.start_btn)
+    assert app._folder_nodes[("INBOX",)]["size_label"].cget("text") == ""
+    assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_LOADING_TEXT
+    app._folder_loading_tick(4)
+    assert app.folder_size_summary.cget("text") == f"云端大小：{g.SPINNER_FRAMES[4]}"
+    assert test_events.qsize() == 2
+
+    app._loading_folder_ids.discard(account_id)
+    app._folder_list_loading_ids.discard(account_id)
+    app._folder_preview_stop_events.pop(account_id, None)
+    app._folder_preview_ignored_ids.discard(account_id)
+    app._state(account_id)["folder_preview_active"] = False
+    app._folder_loading_job = previous_loading_job
+    app._refresh_folder_size_summary(app._state(account_id))
+    while not test_events.empty():
+        test_events.get_nowait()
+
+
+def test_folder_load_previews_remote_sizes_for_all_folders_before_backup(app, monkeypatch):
+    raw, _seen = _fake_mailbox("size-preview", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive", "Broken"),
+                            select_fail_folders=("Broken",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    account = _worker_account("size-preview")
+    account["folders"] = ["INBOX"]
+    app.accounts.append(account)
+    app._refresh_account_list()
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    try:
+        app._loading_folder_ids.add(account["id"])
+        app._folder_worker(account["id"], V, app._account_snapshot(account))
+        events = _drain_worker_events(app)
+        assert ("folder_preview_size", account["id"], "INBOX", "known", 4096) in events
+        assert ("folder_preview_size", account["id"], "Archive", "known", 4096) in events
+        assert ("folder_preview_size", account["id"], "Broken", "unknown", None) in events
+        assert server.header_fetches == [[1], [1]]
+        assert server.body_fetches == []
+
+        loaded = next(index for index, event in enumerate(events) if event[0] == "folders_loaded")
+        for event in events[:loaded + 1]:
+            app._handle_event(event)
+        app._switch_account(account["id"])
+        assert account["id"] in app._loading_folder_ids  # 云端大小仍在后台统计
+        assert account["id"] not in app._folder_list_loading_ids
+        assert app.folder_loading.winfo_manager() == ""
+        assert len(app.folder_rows) == 3
+        assert not is_disabled(app.start_btn)  # 清单已到即可选择并开始备份
+        for event in events[loaded + 1:]:
+            app._handle_event(event)
+            if event[0] == "folder_preview_size":
+                assert app._folder_nodes[("Archive",)]["size_label"].cget("text") == ""
+                assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_LOADING_TEXT
+        assert account["id"] not in app._loading_folder_ids
+        assert not is_disabled(app.start_btn)
+        assert not row_by(app, "Archive")["var"].get()
+        assert not row_by(app, "Broken")["var"].get()
+        assert app._folder_nodes[("Archive",)]["size_label"].cget("text") == (
+            f"约 {g.core.pretty_byte_count(4096)}")
+        assert app._folder_nodes[("Broken",)]["size_label"].cget("text") == "大小未知"
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(4096) in summary
+        assert g.core.pretty_byte_count(8192) not in summary
+        assert "待备份：开始后统计" in summary
+
+        row_by(app, "Archive")["var"].set(True)
+        app._render_folder_checks()
+        summary = app.folder_size_summary.cget("text")
+        assert g.core.pretty_byte_count(8192) in summary
+        assert "待备份：开始后统计" in summary
+
+        row_by(app, "Broken")["var"].set(True)
+        app._render_folder_checks()
+        assert "统计不完整" in app.folder_size_summary.cget("text")
+    finally:
+        if account in app.accounts:
+            app.accounts.remove(account)
+        app._states.pop(account["id"], None)
+        app._refresh_account_list()
+        app._switch_account(app.accounts[0]["id"])
+
+
+def test_folder_preview_stops_after_current_folder_when_backup_starts(app, monkeypatch):
+    """用户开始备份后，预览只收尾当前文件夹，不再扫描剩余文件夹。"""
+    raw, _seen = _fake_mailbox("size-preview-stop", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive"))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    run_scan = g.core.run_with_reconnect
+    stop_event = g.threading.Event()
+    calls = []
+
+    def stop_after_first_folder(*args, **kwargs):
+        result = run_scan(*args, **kwargs)
+        calls.append(True)
+        stop_event.set()
+        return result
+
+    monkeypatch.setattr(g.core, "run_with_reconnect", stop_after_first_folder)
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._folder_worker("preview-stop", V, ("server", "user", "password"), stop_event)
+    events = _drain_worker_events(app)
+
+    assert len(calls) == 1
+    assert len(server.header_fetches) == 1
+    assert server.body_fetches == []
+    assert any(event[0] == "folders_loaded" for event in events)
+    assert any(event[0] == "folder_preview_done" for event in events)
+    assert not any(event[0] == "folder_preview_size" and event[3] == "known" for event in events)
+
+
+def test_backup_start_takes_precedence_over_late_folder_size_preview(app, monkeypatch):
+    """备份开始后停止等待预览；预览迟到事件不得覆盖备份扫描状态。"""
+    monkeypatch.setattr(g, "messagebox", FakeBox())
+    account = g.new_account()
+    account.update({"name": "预览中开始", "user": "preview-start@example.com",
+                    "server": "imap.example.com", "folders": ["INBOX"]})
+    app.accounts.append(account)
+    app._refresh_account_list()
+    account_id = account["id"]
+    app._on_folders_loaded(account_id, NAMES, app._account_snapshot(account))
+    state = app._state(account_id)
+    row = next(row for row in state["folder_rows"] if row["foldername"] == "INBOX")
+    archive_row = next(row for row in state["folder_rows"] if row["foldername"] == "Archive/2024")
+    app._loading_folder_ids.add(account_id)
+    stop_event = g.threading.Event()
+    app._folder_preview_stop_events[account_id] = stop_event
+
+    try:
+        app.events.put(("account_begin", account_id))
+        app.events.put(("folder_preview_size", account_id, "INBOX", "known", 4096))
+        pump(app)
+
+        assert stop_event.is_set()
+        assert row["size_status"] == "scanning"
+        assert row["pending_size_status"] == "scanning"
+        assert archive_row["size_status"] is None
+
+        app.events.put(("folder_preview_done", account_id))
+        pump(app)
+        assert account_id not in app._loading_folder_ids
+        assert account_id not in app._folder_preview_ignored_ids
+        assert state["size_scan_complete"] is False
+        assert row["size_status"] == "scanning"
+    finally:
+        if app._is_account_active(account_id):
+            app.events.put(("account_failed", account_id, "test cleanup"))
+            pump(app)
+        app._loading_folder_ids.discard(account_id)
+        app._folder_list_loading_ids.discard(account_id)
+        app._folder_preview_stop_events.pop(account_id, None)
+        app._folder_preview_ignored_ids.discard(account_id)
+        app.accounts.remove(account)
+        app._states.pop(account_id, None)
+        app._refresh_account_list()
+
+
+def test_worker_reports_server_and_pending_sizes_without_extra_body_fetch(app, monkeypatch, tmp_path):
+    raw, seen = _fake_mailbox("size-estimate", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    current, previous = tmp_path / "current", tmp_path / "previous"
+    account = _worker_account("size-estimate")
+    account.update({"eml": True, "check_previous_root": True,
+                    "previous_backup_root": str(previous)})
+    _write_previous_eml(previous, account["user"], next(iter(seen)))
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(current), app.events, logging.getLogger("test.size-estimate"),
+                        g.threading.Event())
+    events = _drain_worker_events(app)
+    folder_sizes = [event for event in events if event[0] == "folder_size"]
+    assert ("folder_size", account["id"], "INBOX", "scanning", None, None) in folder_sizes
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in folder_sizes
+    assert any(event[0] == "folder_sizes_done" and event[1] == account["id"] for event in events)
+    assert any(event[0] == "totals" and event[1:] == (account["id"], 1, 1, 4096) for event in events)
+    assert [uid for batch in server.body_fetches for uid in batch] == [1]
+
+
+def test_worker_refreshes_folder_estimate_after_uidvalidity_rescan(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("size-rescan", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    original_snapshots = g.core.local_snapshots
+
+    def snapshots(*args, **kwargs):
+        result = original_snapshots(*args, **kwargs)
+        server.uidvalidity = 778
+        server.sizes[1] = 8192
+        return result
+
+    monkeypatch.setattr(g.core, "local_snapshots", snapshots)
+    account = _worker_account("size-rescan")
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(tmp_path / "current"), app.events,
+                        logging.getLogger("test.size-rescan"), g.threading.Event())
+    events = _drain_worker_events(app)
+    folder_sizes = [event for event in events if event[0] == "folder_size"]
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in folder_sizes
+    assert ("folder_size", account["id"], "INBOX", "known", 8192, 8192) in folder_sizes
+    totals = [event for event in events if event[0] == "totals"]
+    assert totals[-1][1:] == (account["id"], 1, 1, 8192)
+    assert [uid for batch in server.body_fetches for uid in batch] == [1]
+
+
+def test_worker_marks_failed_folder_size_unknown(app, monkeypatch, tmp_path):
+    raw, _seen = _fake_mailbox("size-failure", 1)
+    server = UidFetchServer(dict(raw), sizes={1: 4096}, folders=("INBOX", "Archive"),
+                            select_fail_folders=("Archive",))
+    monkeypatch.setattr(g.core, "connect_and_login", lambda _cfg, _log: server)
+    monkeypatch.setattr(g.core.ScanIndex, "open", lambda log, stats=None: None)
+    account = _worker_account("size-failure")
+    account["folders"] = ["INBOX", "Archive"]
+    while not app.events.empty():
+        app.events.get_nowait()
+
+    app._backup_account(account, str(tmp_path / "current"), app.events,
+                        logging.getLogger("test.size-failure"), g.threading.Event())
+    events = _drain_worker_events(app)
+    assert ("folder_size", account["id"], "Archive", "unknown", None, None) in events
+    assert ("folder_size", account["id"], "INBOX", "known", 4096, 4096) in events
 
 
 def test_worker_unreadable_previous_root_fails_before_connect(app, monkeypatch, tmp_path):
@@ -3876,6 +4257,11 @@ def test_uidvalidity_rescan_keeps_completed_bytes_in_the_eta_baseline(app, monke
     assert [event[2:] for event in events if event[0] == "totals"] == [
         (2, 2, 100),
         (2, 1, 100),
+    ], events
+    assert [event[2:] for event in events if event[0] == "folder_size"
+            and event[3] == "known"] == [
+        ("INBOX", "known", 100, 100),
+        ("INBOX", "known", 100, 60),
     ], events
     assert [event[3] for event in events if event[0] == "message"] == [40, 60], events
     assert [event for event in events if event[0] == "account_failed"] == [], events
@@ -4764,7 +5150,7 @@ def test_refresh_button_reloads_folders(app, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     state["snapshot"] = app._account_snapshot(account)
     state["password_prompted"] = state["snapshot"]
 
@@ -4772,7 +5158,7 @@ def test_refresh_button_reloads_folders(app, monkeypatch):
     assert calls == [account["id"]]
     assert state["snapshot"] is None
     assert state["password_prompted"] is None
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     # 还原快照：后续用例切回该账户时按快照去重，不会原地起一次多余的重拉
     state["snapshot"] = app._account_snapshot(account)
@@ -4789,7 +5175,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: loads.append(a[0]))
     monkeypatch.setattr(app, "_ask_password", lambda aid: prompts.append(aid) or answers.pop(0))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     state["folder_rows"] = []
     app.folder_rows = []      # 树上没内容才显示提示（失败提示不叠在已加载的树上）
@@ -4805,7 +5191,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 在失败当刻，殊途同归弹一次）；同快照不重复弹
     answers.append(None)
     app._on_refresh_folders()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._on_folder_load_failed(account["id"], "IMAP authentication failed: bad credentials")
     app.root.update()
     assert prompts == [account["id"]]
@@ -4822,7 +5208,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 手动刷新清掉记忆：失败后又弹
     answers.append(None)
     app._on_refresh_folders()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._on_folder_load_failed(account["id"], "IMAP authentication failed: bad credentials")
     app.root.update()
     assert prompts == [account["id"], account["id"]]
@@ -4830,7 +5216,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     # 补录拿到密码 → 自动强制重拉（勾了保存就落密文）
     answers.append(("new-pass", True))
     loads.clear()
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._ask_folder_password(account["id"])
     assert loads == [account["id"]]
     if DPAPI_OK:
@@ -4842,7 +5228,7 @@ def test_folder_load_failure_shows_hint_and_prompts_password(app, monkeypatch):
     answers.append(None)
     cipher = current_account(app).pop("password_dpapi", None)
     app._run_passwords.pop(account["id"], None)
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._interactive_folder_loads.clear()
     state["snapshot"] = None
     state["password_prompted"] = None
@@ -4923,26 +5309,30 @@ def titled_toplevel(app, title):
 
 
 def test_folder_loading_shows_spinner_and_hides_tree(app, monkeypatch):
-    """加载态（Q2/Q3/Q4）：拉取清单期间树区盖上旋转 spinner、⟳ 禁用；加载完恢复。"""
+    """拉取文件夹清单期间显示 spinner；清单到达后恢复树和开始按钮。"""
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: None)   # 不投事件：加载态停留
     account = current_account(app)
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
     app._state(account["id"])["snapshot"] = None
 
     app._maybe_load_folders(account["id"])
     assert account["id"] in app._loading_folder_ids
+    assert account["id"] in app._folder_list_loading_ids
     assert app.folder_loading.winfo_manager() == "grid"
-    assert app.folder_canvas.winfo_manager() == "grid"   # 树还在，只是被动画层盖住（不可交互）
+    assert app.folder_canvas.winfo_manager() == "grid"   # 清单尚未到达，树还被动画层覆盖
+    assert is_disabled(app.start_btn)   # 清单尚未到达时不能开始备份
     text = str(app.folder_loading_label.cget("text"))
     assert text.startswith(tuple(g.SPINNER_FRAMES)) and text.endswith(g.FOLDER_LOADING_TEXT), text
     assert is_disabled(app.reload_btn)
 
     load_folders(app, NAMES)   # folders_loaded：树回、动画层收、⟳ 恢复
     assert app.folder_loading.winfo_manager() == ""
+    assert account["id"] not in app._folder_list_loading_ids
     assert not is_disabled(app.reload_btn)
+    assert not is_disabled(app.start_btn)
     assert len(app.folder_rows) == 6
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
 
 def test_folder_loading_follows_the_selected_account(app, monkeypatch):
@@ -4954,7 +5344,9 @@ def test_folder_loading_follows_the_selected_account(app, monkeypatch):
     app.accounts.append(second)
     app._refresh_account_list()
     app._loading_folder_ids.clear()
-    app._loading_folder_ids.add(first["id"])   # A 在拉取
+    app._folder_list_loading_ids.clear()
+    app._loading_folder_ids.add(first["id"])
+    app._folder_list_loading_ids.add(first["id"])  # A 正在拉取文件夹清单
     try:
         app._switch_account(first["id"])
         assert app.folder_loading.winfo_manager() == "grid"
@@ -4967,6 +5359,7 @@ def test_folder_loading_follows_the_selected_account(app, monkeypatch):
         assert app.folder_loading.winfo_manager() == "grid"
     finally:
         app._loading_folder_ids.clear()
+        app._folder_list_loading_ids.clear()
         app._sync_folder_loading_view()
         app.accounts.remove(second)
         app._states.pop(second["id"], None)
@@ -5490,13 +5883,14 @@ def test_switching_accounts_triggers_a_silent_load(app, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(g.threading, "Thread", sync_thread)
     monkeypatch.setattr(app, "_folder_worker", lambda *a: calls.append(a[0]))
-    app._loading_folder_ids.clear()
+    clear_folder_load_state(app)
 
     second = g.new_account()
     second.update({"name": "惰性账户", "user": "lazy@example.com", "server": "imap.example.com"})
     app.accounts.append(second)
     app._run_passwords[second["id"]] = "p"   # 会话内临时密码口径，免依赖本机 DPAPI
     app._refresh_account_list()
+    clear_folder_load_state(app)
     try:
         app._switch_account(second["id"])    # 从未拉过 → 触发一次静默加载
         assert calls == [second["id"]], calls
@@ -5505,7 +5899,7 @@ def test_switching_accounts_triggers_a_silent_load(app, monkeypatch):
         app._switch_account(first["id"])     # 快照命中 → 不重复起线程
         assert calls == [second["id"]], calls
     finally:
-        app._loading_folder_ids.clear()
+        clear_folder_load_state(app)
         app._interactive_folder_loads.discard(second["id"])
         app._run_passwords.pop(second["id"], None)
         app.accounts.remove(second)

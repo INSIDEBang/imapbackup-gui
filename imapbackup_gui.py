@@ -220,7 +220,10 @@ FOLDER_LOAD_FAIL_HINT = "文件夹清单加载失败：{reason}，点右上角�
 FOLDER_LOAD_NO_PASSWORD_HINT = "该账户未保存密码，点右上角刷新补录"
 FOLDER_LOAD_INCOMPLETE_HINT = "连接信息不完整，请到设置页「账户」补全"
 FOLDER_FAIL_REASON_MAX = 40   # 失败原因进提示行前的截断长度（防爆宽）
-FOLDER_LOADING_TEXT = "正在加载邮箱文件夹…"   # 加载态（Q2）：树区整体替换为居中 spinner + 这行文案
+FOLDER_LOADING_TEXT = "正在加载邮箱文件夹…"
+FOLDER_SIZE_IDLE_TEXT = "云端大小：尚未统计"
+FOLDER_SIZE_LOADING_TEXT = f"云端大小：{SPINNER_FRAMES[0]}"
+FOLDER_SIZE_SCANNING_TEXT = "云端大小：统计中…"
 
 # 保存反馈（Q5/Q9/Q10）：保存按钮旁的状态文案，一套出口，不再弹 messagebox。
 SAVE_STATUS_OK_TEXT = "已保存"
@@ -1281,7 +1284,10 @@ class BackupApp:
         self._folder_nodes: dict[tuple[str, ...], dict] = {}
         self._folder_clickables: list[tuple[tk.Label, str]] = []
         self._run_spinner_job: str | None = None  # root.after id，备份运行中开始按钮的转圈帧链
-        self._loading_folder_ids: set[str] = set()  # 静默拉文件夹清单的去重：同一账户不重复起线程
+        self._loading_folder_ids: set[str] = set()  # 活动文件夹 worker 去重：清单加载 + 后台大小预览
+        self._folder_list_loading_ids: set[str] = set()  # 仅文件夹清单未到达时遮挡树并禁用开始
+        self._folder_preview_stop_events: dict[str, threading.Event] = {}
+        self._folder_preview_ignored_ids: set[str] = set()  # 备份开始后忽略迟到的预览事件
         # 交互式拉取（手动刷新）的账户集合：认证失败只有它们才弹密码补录，被动拉取一律只提示
         self._interactive_folder_loads: set[str] = set()
         self._config_enabled = True   # 配置区当前启停；_set_config_enabled 维护，供文件夹工具按钮裁决
@@ -1838,7 +1844,7 @@ class BackupApp:
         # 位置与宽高不归 grid：宽听 _fit_top_columns（上部两栏 3:2），高听 _sync_top_region_height。
         self.folder_group = group
         group.columnconfigure(0, weight=1)
-        group.rowconfigure(1, weight=1)
+        group.rowconfigure(2, weight=1)
 
         # 内容四边内边距统一 CARD_PAD（用户选定）：toolbar 顶左、树区左下同值，滚条仍贴面板右内沿。
         toolbar = tk.Frame(group)
@@ -1871,12 +1877,16 @@ class BackupApp:
         # 目标，单行放不下"点箭头=展开、点名字=勾选"两个动作。这里箭头和名称都是真控件，命中区明确。
         # 高度只给 1px 的最小请求：grid 行不会缩到请求高以下，请求大了（曾是 200px）会把整个
         # grid 布局顶出卡片、盖掉 LabelFrame 底边框（用户截图「下边线没了」的根因）；
-        # 实际高度由 row=1 的 weight=1 吃满卡高（高听 _sync_top_region_height）。
+        # 实际高度由 row=2 的 weight=1 吃满卡高（高听 _sync_top_region_height）。
+        self.folder_size_summary_var = tk.StringVar(value=FOLDER_SIZE_IDLE_TEXT)
+        self.folder_size_summary = tk.Label(group, textvariable=self.folder_size_summary_var, anchor="w")
+        self.folder_size_summary.grid(row=1, column=0, columnspan=2, sticky="we",
+                                      padx=CARD_PAD, pady=(4, 0))
         self.folder_canvas = tk.Canvas(group, highlightthickness=0, height=1)
-        self.folder_canvas.grid(row=1, column=0, sticky="nsew", padx=(CARD_PAD, 0), pady=(4, CARD_PAD))
+        self.folder_canvas.grid(row=2, column=0, sticky="nsew", padx=(CARD_PAD, 0), pady=(4, CARD_PAD))
         # 滚条紧贴面板内沿（右边不留白），与下方"邮件列表/运行日志"页签里的滚条贴边方式一致
         folder_scroll = ttk.Scrollbar(group, orient="vertical", command=self._folder_scroll_command)
-        folder_scroll.grid(row=1, column=1, sticky="ns", pady=(4, CARD_PAD))
+        folder_scroll.grid(row=2, column=1, sticky="ns", pady=(4, CARD_PAD))
         self.folder_scroll = folder_scroll
         self.folder_canvas.configure(yscrollcommand=folder_scroll.set)
         self.folder_inner = tk.Frame(self.folder_canvas)
@@ -1884,7 +1894,7 @@ class BackupApp:
         self.folder_inner.bind("<Configure>", self._on_folder_inner_configure)
         # 树区宽度一变就重算名称截断（窗口缩放 / 分栏比例变化都从这里进，双向恢复全文）
         self.folder_canvas.bind("<Configure>", self._on_folder_canvas_configure)
-        self.folder_ph = self._empty_hint(group, FOLDER_PLACEHOLDER_TEXT, 1, 0)
+        self.folder_ph = self._empty_hint(group, FOLDER_PLACEHOLDER_TEXT, 2, 0)
         # 加载态（Q2）：拉取清单期间动画层盖住整个树区（含滚条列），树与旧内容不接受交互；
         # 只 grid_remove 收放，树与滚条的格位参数不用动（_show_folder_loading）。
         self.folder_loading = tk.Frame(group)
@@ -2471,6 +2481,9 @@ class BackupApp:
         if state is None:
             state = {"snapshot": None,              # (server, user, password_dpapi) 静默拉清单当刻的值
                      "folder_rows": [], "open_keys": None,  # open_keys=None → 首次全部展开
+                     "size_scan_started": False, "size_scan_complete": False,
+                     "folder_preview_active": False,
+                     "size_summary_text": FOLDER_SIZE_IDLE_TEXT,
                      "messages": [], "row_index": 0,
                      "server_total": 0, "pending_total": 0, "backed": 0,
                      "pending_bytes": 0, "done_bytes": 0, "speed": SpeedTracker(),
@@ -2566,13 +2579,20 @@ class BackupApp:
                 self._show_folder_hint(account_id, FOLDER_LOAD_INCOMPLETE_HINT)
             return
         self._loading_folder_ids.add(account_id)
+        self._folder_list_loading_ids.add(account_id)
+        preview_stop_event = threading.Event()
+        self._folder_preview_stop_events[account_id] = preview_stop_event
+        self._folder_preview_ignored_ids.discard(account_id)
         if interactive:
             self._interactive_folder_loads.add(account_id)
         else:
             self._interactive_folder_loads.discard(account_id)
         threading.Thread(target=self._folder_worker,
-                         args=(account_id, v, self._account_snapshot(account)), daemon=True).start()
+                         args=(account_id, v, self._account_snapshot(account), preview_stop_event),
+                         daemon=True).start()
         self._sync_folder_loading_view()   # 加载态立即显示（Q3）：可见账户才盖动画层
+        if account_id == self._selected_account_id:
+            self._update_start_state()
 
     def _on_refresh_folders(self) -> None:
         """手动刷新（邮箱文件夹工具栏的 ⟳）：丢掉快照强制重拉，密码类失败照旧弹补录。
@@ -2600,21 +2620,28 @@ class BackupApp:
         """加载层的收放：盖在树区上方（Q2 的「整体替换」观感），收掉即恢复树与提示的原样。"""
         self.folder_loading.grid_remove()
         if show:
-            self.folder_loading.grid(row=1, column=0, columnspan=2, sticky="nsew")
+            self.folder_loading.grid(row=2, column=0, columnspan=2, sticky="nsew")
             self.folder_loading.tkraise()
 
     def _start_folder_loading(self) -> None:
-        """文件夹加载动画的帧链入口（防重复进入：旧 job 不取消会留下第二条帧链）。"""
+        """文件夹请求与大小预览共用的帧链入口，避免重复启动动画。"""
         if self._folder_loading_job is None:
             self._folder_loading_tick(0)
 
     def _folder_loading_tick(self, index: int) -> None:
-        """画第 index 帧；可见账户仍在拉取就排下一帧，否则收链（帧推进单独成方法，测试可直接驱动）。"""
-        if self._selected_account_id not in self._loading_folder_ids:
+        """推进清单加载或云端大小预览的 spinner；不再忙碌时收链。"""
+        account_id = self._selected_account_id
+        state = self._visible_state()
+        frame = SPINNER_FRAMES[index % len(SPINNER_FRAMES)]
+        if account_id in self._folder_list_loading_ids:
+            self.folder_loading_label.configure(text=f"{frame} {FOLDER_LOADING_TEXT}")
+        elif state is not None and state.get("folder_preview_active"):
+            text = f"云端大小：{frame}"
+            state["size_summary_text"] = text
+            self.folder_size_summary_var.set(text)
+        else:
             self._folder_loading_job = None
             return
-        self.folder_loading_label.configure(
-            text=f"{SPINNER_FRAMES[index % len(SPINNER_FRAMES)]} {FOLDER_LOADING_TEXT}")
         self._folder_loading_job = self.root.after(SPINNER_INTERVAL_MS, self._folder_loading_tick, index + 1)
 
     def _stop_folder_loading(self) -> None:
@@ -2623,19 +2650,22 @@ class BackupApp:
             self._folder_loading_job = None
 
     def _sync_folder_loading_view(self) -> None:
-        """加载态的唯一裁决点（Q8）：可见账户在拉清单就盖动画层并禁 ⟳，否则收掉恢复。
+        """只在文件夹清单尚未到达时遮挡树；之后大小预览在后台静默进行。
 
         Note:
             只跟随当前选中账户：别的账户在后台加载/完成都不打断眼前的树（切账户经
-            `_render_account_detail` 回到这里换视图）。⟳ 的禁用只管加载态；运行中的
-            配置锁由 `_set_config_enabled` 负责，两者不抢同一个 state。
+            `_render_account_detail` 回到这里换视图）。刷新按钮在整个 worker 结束前禁用，
+            但文件夹清单到达后树与开始备份按钮立即可用。
         """
-        loading = (self._selected_account_id is not None
-                   and self._selected_account_id in self._loading_folder_ids)
+        account_id = self._selected_account_id
+        state = self._visible_state()
+        loading = account_id is not None and account_id in self._folder_list_loading_ids
+        worker_active = account_id is not None and account_id in self._loading_folder_ids
+        previewing = state is not None and bool(state.get("folder_preview_active"))
         self._show_folder_loading(loading)
         if not self._visible_account_active():
-            self.reload_btn.configure(state="disabled" if loading else "normal")
-        if loading:
+            self.reload_btn.configure(state="disabled" if worker_active else "normal")
+        if loading or previewing:
             self._start_folder_loading()
         else:
             self._stop_folder_loading()
@@ -2679,45 +2709,110 @@ class BackupApp:
                            basedir=basedir, icloud=False, quiet=False, user=v["user"], server=v["server"],
                            password=v["password"], timeout=60, port=v["port"], eml_dir=eml_dir)
 
-    def _folder_worker(self, account_id: str, v: dict, snapshot: tuple[str, str, str]) -> None:
-        """静默拉文件夹清单的线程入口：登录并 LIST，结果经事件队列回主线程。"""
+    def _folder_worker(self, account_id: str, v: dict, snapshot: tuple[str, str, str],
+                       preview_stop_event: threading.Event | None = None) -> None:
+        """先发布文件夹清单，再后台预览云端大小；停止信号只影响大小预览。"""
         log = logging.getLogger("imapbackup")
         cfg = self._core_config(v)
+        server = None
         try:
             server = core.connect_and_login(cfg, log)
             try:
                 names = core.get_names(server, False, True, quiet=False, log=log)
+            except SystemExit as e:
+                self.events.put(("folder_load_failed", (account_id, str(e))))
+                return
+            except Exception as e:
+                log.exception("拉取文件夹清单失败")
+                self.events.put(("folder_load_failed", (account_id, f"{type(e).__name__}: {e}")))
+                return
+
+            self.events.put(("folders_loaded", (account_id, names, snapshot, True)))
+            reconnect_stats = core.ReconnectStats()
+
+            def reconnect():
+                return core.connect_for_reconnect(cfg, log)
+
+            try:
+                for foldername, _filename, _eml_relpath, display in names:
+                    if preview_stop_event is not None and preview_stop_event.is_set():
+                        break
+                    self.events.put(("folder_preview_size", account_id, foldername, "scanning", None))
+
+                    def scan(conn, folder=foldername, shown=display):
+                        return core.scan_folder(conn, folder, True, False, log, display=shown)
+
+                    try:
+                        result, server = core.run_with_reconnect(
+                            server, reconnect, scan,
+                            should_stop=(preview_stop_event.is_set if preview_stop_event is not None else None),
+                            log=log, stats=reconnect_stats)
+                    except core.ReconnectStopped:
+                        break
+                    except core.SkipFolderException as e:
+                        log.warning("%s：云端大小扫描失败（%s）", display, e)
+                        self.events.put(("folder_preview_size", account_id, foldername, "unknown", None))
+                        continue
+                    except Exception:
+                        log.exception("%s：云端大小扫描失败", display)
+                        self.events.put(("folder_preview_size", account_id, foldername, "unknown", None))
+                        break
+                    if preview_stop_event is not None and preview_stop_event.is_set():
+                        break
+                    size_bytes = sum(size for _, size in result.messages.values())
+                    self.events.put(("folder_preview_size", account_id, foldername, "known", size_bytes))
             finally:
-                with contextlib.suppress(Exception):
-                    server.logout()
-            self.events.put(("folders_loaded", (account_id, names, snapshot)))
+                self.events.put(("folder_preview_done", account_id))
         except SystemExit as e:
             self.events.put(("folder_load_failed", (account_id, str(e))))
         except Exception as e:
             log.exception("拉取文件夹清单失败")
             self.events.put(("folder_load_failed", (account_id, f"{type(e).__name__}: {e}")))
+        finally:
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    server.logout()
 
-    def _on_folders_loaded(self, account_id: str, names: list[tuple], snapshot: tuple[str, str, str]) -> None:
-        """静默拉到清单：为该账户建文件夹行、记下快照，可见时才动界面。"""
-        self._loading_folder_ids.discard(account_id)
+    def _on_folders_loaded(self, account_id: str, names: list[tuple], snapshot: tuple[str, str, str],
+                           preview_sizes: bool = False) -> None:
+        """清单到达即显示；若后台仍预览大小，保留 worker 去重并允许立即开始备份。"""
+        self._folder_list_loading_ids.discard(account_id)
+        if not preview_sizes:
+            self._loading_folder_ids.discard(account_id)
+            self._folder_preview_stop_events.pop(account_id, None)
         self._interactive_folder_loads.discard(account_id)
         account = self._find_account(account_id)
         if account is None:
+            self._sync_folder_loading_view()
             return
         state = self._state(account_id)
         if account_id == self._selected_account_id:
             self._sync_visible_folder_choices()  # 重建前先把界面上的勾选收回账户，重建不丢改动
         self._fill_folder_rows(state, account, names)
+        state["size_scan_started"] = False
+        state["size_scan_complete"] = False
+        state["folder_preview_active"] = preview_sizes
+        state["size_summary_text"] = FOLDER_SIZE_IDLE_TEXT
+        self._refresh_folder_size_summary(state)
         state["snapshot"] = snapshot
         self.log.info("账户 %s：已加载 %d 个邮箱文件夹", account_display(account), len(names))
         if account_id == self._selected_account_id:
             self._render_folder_tree(state)
             self._update_start_state()
-        self._sync_folder_loading_view()   # 收动画层；后台账户完成不打断可见账户的显示（Q8）
+        self._sync_folder_loading_view()   # 清单到达即收动画层，后台尺寸扫描不再挡树或开始按钮
 
     def _on_folder_load_failed(self, account_id: str, message: str) -> None:
         """静默拉清单失败：写日志 + 文件夹区提示可刷新重试；密码类失败仅交互式拉取才弹补录窗。"""
         self._loading_folder_ids.discard(account_id)
+        self._folder_list_loading_ids.discard(account_id)
+        state = self._states.get(account_id)
+        if state is not None:
+            state["folder_preview_active"] = False
+            self._refresh_folder_size_summary(state)
+        stop_event = self._folder_preview_stop_events.pop(account_id, None)
+        if stop_event is not None:
+            stop_event.set()
+        self._folder_preview_ignored_ids.discard(account_id)
         interactive = account_id in self._interactive_folder_loads
         self._interactive_folder_loads.discard(account_id)
         account = self._find_account(account_id)
@@ -2726,6 +2821,8 @@ class BackupApp:
         reason = message if len(message) <= FOLDER_FAIL_REASON_MAX else message[:FOLDER_FAIL_REASON_MAX] + ELLIPSIS
         self._show_folder_hint(account_id, FOLDER_LOAD_FAIL_HINT.format(reason=reason))
         self._sync_folder_loading_view()   # 失败即退出加载态（Q4），旧树/提示恢复显示
+        if account_id == self._selected_account_id:
+            self._update_start_state()
         if _is_auth_failure(message) and interactive:
             self._maybe_prompt_folder_password(account_id)
 
@@ -2741,6 +2838,8 @@ class BackupApp:
                          "eml_relpath": eml_relpath, "display": display, "path": path,
                          "label": last_folder_segment(display, path),
                          "var": tk.BooleanVar(value=foldername in checked),
+                         "size_status": None, "size_bytes": None,
+                         "pending_size_status": None, "pending_size_bytes": None,
                          "check_btn": None})
         state["folder_rows"] = sorted(rows, key=lambda r: r["path"])
 
@@ -2779,6 +2878,7 @@ class BackupApp:
         if self.folder_rows:
             state["open_keys"] = {key for key, node in self._folder_nodes.items() if node["open"]}
         self._render_folder_checks()
+        self._refresh_folder_size_summary(state)
         self._wheel_accum = 0   # 换了棵树，上一棵树没攒满一格的滚轮余量作废
         # 空树不会触发 folder_inner 的 <Configure>（只有增长触发），请求高度也不会自行重算，
         # 范围与行距在这里显式归零——不然上一棵树的区域和单位会留在没内容的树上
@@ -2812,7 +2912,9 @@ class BackupApp:
         node["frame"] = frame
 
         row = tk.Frame(frame)
-        row.pack(anchor="w")
+        row.pack(fill="x")
+        node["size_label"] = tk.Label(row, anchor="e")
+        node["size_label"].pack(side="right", padx=(CARD_PAD, 0))
         node["prefix_label"] = None
         if len(key) == 1:
             # 一级行：不画 ├/└ 层级符号（用户选定），复选框直接贴树区左缘的 CARD_PAD 标准内边距，
@@ -2858,6 +2960,7 @@ class BackupApp:
             for r in rows:
                 self.folder_rows.append(r)
                 r["check_btn"] = name_label
+        self._render_folder_node_size(node)
 
         node["kids"] = tk.Frame(frame)
         self._pack_kids(node)
@@ -2943,7 +3046,8 @@ class BackupApp:
                 glyph = CHECK_OFF
             # 全文带勾选符（气泡与「没截断」判定都按这一份比），显示文本按树区宽截断
             node["text_full"] = f"{glyph} {node['label']}"
-            self._fit_folder_names_for(node)
+            self._render_folder_node_size(node)
+        self._refresh_folder_size_summary()
 
     def _fit_folder_names_for(self, node: dict) -> None:
         """单个节点的名称截断（_fit_folder_names 的逐节点口径，重建与勾选翻转共用）。"""
@@ -2957,14 +3061,182 @@ class BackupApp:
             node["text_shown"] = node["text_full"]
             return
         glyph_w = self._text_font().measure(CHECK_ON + " ")
+        size_label = node.get("size_label")
+        size_w = (size_label.winfo_reqwidth() + CARD_PAD
+                  if size_label is not None and size_label.cget("text") else 0)
         if len(key) == 1:
-            # 一级行没有前置槽：只扣勾选符与右留白；展开箭头跟在名称后时再扣它那一截
+            # 一级行没有前置槽：扣勾选符、右留白和大小标签；展开箭头跟在名称后时再扣它那一截
             arrow = node.get("arrow")
             trailing_w = (arrow.winfo_reqwidth() + 4) if arrow is not None else 0
-            budget = canvas_w - glyph_w - 12 - trailing_w
+            budget = canvas_w - glyph_w - 12 - trailing_w - size_w
         else:
-            budget = canvas_w - TREE_INDENT_W * (len(key) - 1) - ARROW_SLOT_W - glyph_w - 12
+            budget = (canvas_w - TREE_INDENT_W * (len(key) - 1) - ARROW_SLOT_W
+                      - glyph_w - 12 - size_w)
         self._fit_name_label(label, node, max(int(budget), 40))
+
+    def _render_folder_node_size(self, node: dict) -> None:
+        """显示该文件夹行的估算大小；同一路径的多个邮箱文件夹必须共同完整才显示合计。"""
+        selected = [row for row in node["rows"] if row["var"].get()]
+        rows = selected or [row for row in node["rows"] if row.get("size_status") is not None]
+        statuses = [row.get("size_status") for row in rows]
+        if not rows or all(status is None for status in statuses):
+            text = ""
+        elif "scanning" in statuses or ("known" in statuses and None in statuses):
+            text = "统计中…"
+        elif "unknown" in statuses or any(status is None for status in statuses):
+            text = "大小未知"
+        else:
+            size_bytes = sum(int(row["size_bytes"]) for row in rows)
+            text = f"约 {core.pretty_byte_count(size_bytes)}"
+        node["size_label"].configure(text=text)
+        self._fit_folder_names_for(node)
+
+    def _folder_size_summary_text(self, state: dict) -> str:
+        """汇总已勾选文件夹的云端大小与可用时的待备份大小。"""
+        rows = [row for row in state["folder_rows"] if row["var"].get()]
+        if not state["folder_rows"] or not state.get("size_scan_started"):
+            return FOLDER_SIZE_IDLE_TEXT
+        if not rows:
+            return "未选择邮箱文件夹"
+        statuses = [row.get("size_status") for row in rows]
+        if "scanning" in statuses or (not state.get("size_scan_complete") and None in statuses):
+            return FOLDER_SIZE_SCANNING_TEXT
+        known_rows = [row for row in rows if row.get("size_status") == "known"]
+        incomplete = len(known_rows) != len(rows)
+        if known_rows:
+            remote = f"已选云端约 {core.pretty_byte_count(sum(int(row['size_bytes']) for row in known_rows))}"
+            if incomplete:
+                remote += "（统计不完整）"
+        else:
+            remote = "云端大小未知（统计不完整）" if incomplete else FOLDER_SIZE_IDLE_TEXT
+
+        pending_statuses = [row.get("pending_size_status") for row in rows]
+        pending_rows = [row for row in rows if row.get("pending_size_status") == "known"]
+        if "scanning" in pending_statuses:
+            pending = "待备份：统计中…"
+        elif "unknown" in pending_statuses:
+            if pending_rows:
+                pending_bytes = sum(int(row["pending_size_bytes"]) for row in pending_rows)
+                pending = f"待备份约 {core.pretty_byte_count(pending_bytes)}（统计不完整）"
+            else:
+                pending = "待备份未知（统计不完整）"
+        elif pending_rows and len(pending_rows) == len(rows):
+            pending_bytes = sum(int(row["pending_size_bytes"]) for row in pending_rows)
+            pending = f"待备份约 {core.pretty_byte_count(pending_bytes)}"
+        else:
+            pending = "待备份：开始后统计"
+        return f"{remote}；{pending}"
+
+    def _refresh_folder_size_summary(self, state: dict | None = None) -> None:
+        """同步一个账户的大小汇总，并仅在该账户可见时更新控件。"""
+        if state is None:
+            state = self._visible_state()
+        if state is None:
+            self.folder_size_summary_var.set(FOLDER_SIZE_IDLE_TEXT)
+            return
+        text = self._folder_size_summary_text(state)
+        display_text = FOLDER_SIZE_LOADING_TEXT if state.get("folder_preview_active") else text
+        state["size_summary_text"] = display_text
+        if self._selected_account_id is not None and state is self._states.get(self._selected_account_id):
+            self.folder_size_summary_var.set(display_text)
+
+    def _clear_pending_size_estimates(self, state: dict) -> None:
+        """配置改变后丢弃依赖输出格式与备份位置的旧待备份估算。"""
+        for row in state["folder_rows"]:
+            row["pending_size_status"] = None
+            row["pending_size_bytes"] = None
+        self._refresh_folder_size_summary(state)
+
+    def _on_folder_preview_size(self, account_id: str, foldername: str, status: str,
+                                size_bytes: int | None) -> None:
+        """缓存后台云端大小预览结果，整轮扫描完成前不刷新界面。"""
+        state = self._states.get(account_id)
+        if (state is None or account_id in self._folder_preview_ignored_ids
+                or status not in {"scanning", "known", "unknown"}):
+            return
+        if status == "known" and (type(size_bytes) is not int or size_bytes < 0):
+            status = "unknown"
+        matched = False
+        for row in state["folder_rows"]:
+            if row["foldername"] != foldername:
+                continue
+            matched = True
+            row["size_status"] = status
+            row["size_bytes"] = size_bytes if status == "known" else None
+        if not matched:
+            return
+        # Hold per-folder results until the sweep ends, so the tree appears first and
+        # the estimate labels arrive together instead of changing while the user selects.
+
+    def _on_folder_preview_done(self, account_id: str) -> None:
+        """收束后台云端大小预览；备份已开始时不覆盖其扫描状态。"""
+        state = self._states.get(account_id)
+        ignored = account_id in self._folder_preview_ignored_ids
+        self._folder_preview_ignored_ids.discard(account_id)
+        if state is not None:
+            state["folder_preview_active"] = False
+            if not ignored:
+                state["size_scan_started"] = True
+                state["size_scan_complete"] = True
+                for row in state["folder_rows"]:
+                    if row.get("size_status") in {None, "scanning"}:
+                        row["size_status"] = "unknown"
+            if account_id == self._selected_account_id:
+                for node in self._folder_nodes.values():
+                    self._render_folder_node_size(node)
+            self._refresh_folder_size_summary(state)
+        self._loading_folder_ids.discard(account_id)
+        self._folder_list_loading_ids.discard(account_id)
+        self._folder_preview_stop_events.pop(account_id, None)
+        self._sync_folder_loading_view()
+        if account_id == self._selected_account_id:
+            self._update_start_state()
+
+    def _on_folder_size(self, account_id: str, foldername: str, status: str,
+                        size_bytes: int | None, pending_size_bytes: int | None) -> None:
+        """应用备份扫描对单个已选文件夹的云端与待备份大小。"""
+        state = self._states.get(account_id)
+        if state is None or status not in {"scanning", "known", "unknown"}:
+            return
+        if status == "known" and (type(size_bytes) is not int or size_bytes < 0
+                                  or type(pending_size_bytes) is not int or pending_size_bytes < 0):
+            status = "unknown"
+        matched = False
+        for row in state["folder_rows"]:
+            if row["foldername"] != foldername:
+                continue
+            matched = True
+            row["size_status"] = status
+            row["size_bytes"] = size_bytes if status == "known" else None
+            row["pending_size_status"] = status
+            row["pending_size_bytes"] = pending_size_bytes if status == "known" else None
+        if not matched:
+            return
+        state["size_scan_started"] = True
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                if any(row["foldername"] == foldername for row in node["rows"]):
+                    self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
+
+    def _on_folder_sizes_done(self, account_id: str) -> None:
+        """收束备份首遍扫描；未完成或失败的已选文件夹保持未知，不显示为 0。"""
+        state = self._states.get(account_id)
+        if state is None:
+            return
+        state["size_scan_started"] = True
+        state["size_scan_complete"] = True
+        for row in state["folder_rows"]:
+            if not row["var"].get():
+                continue
+            if row.get("size_status") in {None, "scanning"}:
+                row["size_status"] = "unknown"
+            if row.get("pending_size_status") in {None, "scanning"}:
+                row["pending_size_status"] = "unknown"
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
 
     def _on_folder_inner_configure(self, _event=None) -> None:
         """树区内容重排后（首次铺满、加载完文件夹、窗口缩放）同步滚动范围与行距。"""
@@ -3255,6 +3527,7 @@ class BackupApp:
             self.folder_canvas.yview_moveto(0)
             self.folder_ph.configure(text=FOLDER_PLACEHOLDER_TEXT)
             self._toggle_hint(self.folder_ph, True)
+            self.folder_size_summary_var.set(FOLDER_SIZE_IDLE_TEXT)
             self._render_messages(None)
             self.server_total = self.pending_total = self.backed_count = 0
             self.progress.configure(maximum=1, value=0)
@@ -3701,6 +3974,8 @@ class BackupApp:
         if account["id"] == self._selected_account_id:
             self._render_card(account)
         self._save_column_config()
+        if state := self._states.get(account["id"]):
+            self._clear_pending_size_estimates(state)
         self._show_account_save_status(SAVE_STATUS_OK_TEXT, ok=True)   # 只报保存本身（Q6）
         self._maybe_load_folders(account["id"])   # 保存后静默补拉该账户的文件夹清单
         self.log.info("保存账户 %s（%s）", account_display(account), user)
@@ -3713,6 +3988,8 @@ class BackupApp:
         if account is not None:
             account["mbox"] = bool(self.mbox_var.get())
             account["eml"] = bool(self.eml_var.get())
+            if state := self._states.get(account["id"]):
+                self._clear_pending_size_estimates(state)
         self._update_start_state()
 
     def _set_all_folders(self, value: bool) -> None:
@@ -4386,6 +4663,7 @@ class BackupApp:
             self.stop_btn.configure(state="disabled", image=self.blank_icon)
         else:
             ok = (state is not None
+                  and self._selected_account_id not in self._folder_list_loading_ids
                   and any(r["var"].get() for r in self.folder_rows)
                   and (self.mbox_var.get() or self.eml_var.get()))
             self.start_btn.configure(state="normal" if ok else "disabled")
@@ -5066,6 +5344,9 @@ class BackupApp:
                 completed_bytes = sum(size for msg_id, (_, size) in plan.pending.items() if msg_id in written)
                 plan.scan, plan.pending = scan, pending
                 sizes = {msg_id: size for msg_id, (_, size) in pending.items()}
+                server_size = sum(size for _, size in scan.messages.values())
+                pending_size = sum(size for _, size in pending.values())
+                eq.put(("folder_size", account_id, foldername, "known", server_size, pending_size))
                 server_total, pending_total, pending_bytes = totals()
                 eq.put(("totals", account_id, server_total, pending_total,
                         pending_bytes + completed_bytes))
@@ -5094,6 +5375,7 @@ class BackupApp:
                 if stop_event.is_set():
                     break
                 foldername, filename, eml_relpath, display = n
+                eq.put(("folder_size", account_id, foldername, "scanning", None, None))
 
                 def scan_attempt(conn, folder=foldername, shown=display, ordinal=i):
                     emit_phase("scanning", f"扫描 {ordinal}/{len(selected)}：{shown}", shown)
@@ -5107,6 +5389,7 @@ class BackupApp:
                     break
                 except core.SkipFolderException as e:
                     folder_failures += 1
+                    eq.put(("folder_size", account_id, foldername, "unknown", None, None))
                     self.log.warning("%s：文件夹失败（%s）", display, e)
                     continue
                 # 两种格式各自判重：任一已选格式缺这封就算待备份，写盘时只补缺的那一份。
@@ -5120,10 +5403,15 @@ class BackupApp:
                         previous_eml_root=previous_dir if eml_root is not None else None)
                 except OSError as e:
                     folder_failures += 1
+                    eq.put(("folder_size", account_id, foldername, "unknown", None, None))
                     log.warning("%s：旧备份位置读取失败（%s）", display, e)
                     continue
                 new = core.pending_messages(scan.messages, local_mbox, local_eml)
+                server_size = sum(size for _, size in scan.messages.values())
+                pending_size = sum(size for _, size in new.values())
+                eq.put(("folder_size", account_id, foldername, "known", server_size, pending_size))
                 plans.append(_FolderPlan(n, scan, local_mbox, local_eml, new))
+            eq.put(("folder_sizes_done", account_id))
             server_total, pending_total, pending_bytes = totals()
             eq.put(("totals", account_id, server_total, pending_total, pending_bytes))
 
@@ -5144,10 +5432,12 @@ class BackupApp:
                         break
                     except core.SkipFolderException as e:
                         folder_failures += 1
+                        eq.put(("folder_size", account_id, plan.name[0], "unknown", None, None))
                         self.log.warning("%s：文件夹失败（%s）", display, e)
                         continue
                     except core.FolderFetchError as e:
                         folder_failures += 1
+                        eq.put(("folder_size", account_id, plan.name[0], "unknown", None, None))
                         self.log.warning("%s：取信失败（%s）", display, e)
                         continue
                 server_total, pending_total, _ = totals()
@@ -5263,6 +5553,9 @@ class BackupApp:
             while True:
                 ev = self.events.get_nowait()
                 self._handle_event(ev)
+                if (ev[0] == "folders_loaded" and len(ev[1]) > 3 and ev[1][3]):
+                    # Let Tk paint the folder tree before draining the queued size-preview events.
+                    break
         except queue.Empty:
             pass
         self._flush_message_rows()
@@ -5284,6 +5577,14 @@ class BackupApp:
             self._on_phase(*ev[1:])
         elif kind == "totals":
             self._on_totals(*ev[1:])
+        elif kind == "folder_preview_size":
+            self._on_folder_preview_size(*ev[1:])
+        elif kind == "folder_preview_done":
+            self._on_folder_preview_done(ev[1])
+        elif kind == "folder_size":
+            self._on_folder_size(*ev[1:])
+        elif kind == "folder_sizes_done":
+            self._on_folder_sizes_done(ev[1])
         elif kind == "message":
             self._on_message_event(*ev[1:])
         elif kind == "account_done":
@@ -5302,8 +5603,30 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        preview_interrupted = account_id in self._loading_folder_ids
+        if preview_interrupted:
+            self._folder_preview_ignored_ids.add(account_id)
+            stop_event = self._folder_preview_stop_events.get(account_id)
+            if stop_event is not None:
+                stop_event.set()
         state["messages"] = []
         state["row_index"] = 0
+        state["size_scan_started"] = True
+        state["size_scan_complete"] = False
+        for row in state["folder_rows"]:
+            row["pending_size_status"] = None
+            row["pending_size_bytes"] = None
+            if preview_interrupted:
+                row["size_status"] = None
+                row["size_bytes"] = None
+            if row["var"].get():
+                row["size_status"] = "scanning"
+                row["size_bytes"] = None
+                row["pending_size_status"] = "scanning"
+        if account_id == self._selected_account_id:
+            for node in self._folder_nodes.values():
+                self._render_folder_node_size(node)
+        self._refresh_folder_size_summary(state)
         state["server_total"] = state["pending_total"] = state["backed"] = 0
         state["pending_bytes"] = state["done_bytes"] = 0
         state["speed"] = SpeedTracker()
@@ -5391,6 +5714,7 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        self._on_folder_sizes_done(account_id)
         failure_parts = []
         if fetch_failed:
             failure_parts.append(f"取信失败 {fetch_failed} 封")
@@ -5454,6 +5778,7 @@ class BackupApp:
         state = self._states.get(account_id)
         if state is None:
             return
+        self._on_folder_sizes_done(account_id)
         failed_account = self._find_account(account_id)
         name = account_display(failed_account) if failed_account is not None else account_id
         state["run_phase"] = PHASE_IDLE
