@@ -413,6 +413,44 @@ def test_eta_format_uses_ceiling_minutes(seconds, expected):
     assert g._format_eta(seconds) == expected
 
 
+def test_startup_loads_all_configured_account_folders_without_switching(monkeypatch):
+    first, selected, incomplete = (g.new_account() for _ in range(3))
+    for account, user in ((first, "first@example.com"), (selected, "selected@example.com"),
+                          (incomplete, "incomplete@example.com")):
+        account.update(user=user, server="imap.example.com")
+    first["password_dpapi"] = selected["password_dpapi"] = "fake-cipher"
+    monkeypatch.setattr(g.BackupApp, "_read_ui_settings", lambda _: {
+        "accounts": [first, selected, incomplete], "selected_account": selected["id"],
+    })
+    monkeypatch.setattr(g, "_dpapi_decrypt", lambda _: "fake-password")
+    monkeypatch.setattr(g.BackupApp, "_setup_logging", lambda _: None)
+    monkeypatch.setattr(g, "_make_tray", lambda *_: None)
+    monkeypatch.setattr(g.threading, "Thread", sync_thread)
+    monkeypatch.setattr(g.BackupApp, "_ask_password", lambda *_: pytest.fail("startup must not prompt"))
+    connected = []
+
+    def connect(config, _log):
+        connected.append(config.user)
+        return UidFetchServer({})
+
+    monkeypatch.setattr(g.core, "connect_and_login", connect)
+    monkeypatch.setattr(g.core, "connect_for_reconnect", connect)
+    instance = g.BackupApp()
+    try:
+        assert sorted(connected) == [first["user"], selected["user"]]
+        assert instance.folder_loading.winfo_manager() == "grid"
+        assert instance.folder_size_summary.cget("text") == ""
+
+        pump(instance)
+        instance._switch_account(first["id"])
+        assert [row["foldername"] for row in instance.folder_rows] == ["INBOX"]
+        assert sorted(connected) == [first["user"], selected["user"]]
+    finally:
+        for job in instance.root.tk.splitlist(instance.root.tk.call("after", "info")):
+            instance.root.after_cancel(job)
+        instance.root.destroy()
+
+
 def test_window_initial_state(app):
     assert app.root.title() == "IMAP Backup GUI"
     assert is_disabled(app.start_btn)
@@ -856,7 +894,7 @@ def test_folder_size_summary_is_restored_when_switching_accounts(app, monkeypatc
     monkeypatch.setattr(app, "_maybe_load_folders", lambda _account_id: None)
     try:
         app._switch_account(second["id"])
-        assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_IDLE_TEXT
+        assert app.folder_size_summary.cget("text") == ""
         app._switch_account(account_id)
         assert app.folder_size_summary.cget("text") == expected
     finally:

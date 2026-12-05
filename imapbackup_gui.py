@@ -221,7 +221,6 @@ FOLDER_LOAD_NO_PASSWORD_HINT = "该账户未保存密码，点右上角刷新补
 FOLDER_LOAD_INCOMPLETE_HINT = "连接信息不完整，请到设置页「账户」补全"
 FOLDER_FAIL_REASON_MAX = 40   # 失败原因进提示行前的截断长度（防爆宽）
 FOLDER_LOADING_TEXT = "正在加载邮箱文件夹…"
-FOLDER_SIZE_IDLE_TEXT = "云端大小：尚未统计"
 FOLDER_SIZE_LOADING_TEXT = f"云端大小：{SPINNER_FRAMES[0]}"
 FOLDER_SIZE_SCANNING_TEXT = "云端大小：统计中…"
 
@@ -1348,7 +1347,8 @@ class BackupApp:
         self._refresh_edit_list(self.accounts[0]["id"] if self.accounts else None)
         self._render_account_detail()
         self._update_start_state()
-        self._maybe_load_folders(self._selected_account_id)   # 启动静默拉选中账户的文件夹清单
+        for account in self.accounts:
+            self._maybe_load_folders(account["id"])
         self._show_page(PAGE_BACKUP)
         # 窗口真正落地后再摆一次几何：菜单栏在落地前会把客户区高度吃掉一截（真机实测默认 736
         # 变成 716），落地后设置才生效、所见即所得。最大化时不许再动——ADR 0008 要求先恢复
@@ -1878,7 +1878,7 @@ class BackupApp:
         # 高度只给 1px 的最小请求：grid 行不会缩到请求高以下，请求大了（曾是 200px）会把整个
         # grid 布局顶出卡片、盖掉 LabelFrame 底边框（用户截图「下边线没了」的根因）；
         # 实际高度由 row=2 的 weight=1 吃满卡高（高听 _sync_top_region_height）。
-        self.folder_size_summary_var = tk.StringVar(value=FOLDER_SIZE_IDLE_TEXT)
+        self.folder_size_summary_var = tk.StringVar()
         self.folder_size_summary = tk.Label(group, textvariable=self.folder_size_summary_var, anchor="w")
         self.folder_size_summary.grid(row=1, column=0, columnspan=2, sticky="we",
                                       padx=CARD_PAD, pady=(4, 0))
@@ -2483,7 +2483,6 @@ class BackupApp:
                      "folder_rows": [], "open_keys": None,  # open_keys=None → 首次全部展开
                      "size_scan_started": False, "size_scan_complete": False,
                      "folder_preview_active": False,
-                     "size_summary_text": FOLDER_SIZE_IDLE_TEXT,
                      "messages": [], "row_index": 0,
                      "server_total": 0, "pending_total": 0, "backed": 0,
                      "pending_bytes": 0, "done_bytes": 0, "speed": SpeedTracker(),
@@ -2637,7 +2636,6 @@ class BackupApp:
             self.folder_loading_label.configure(text=f"{frame} {FOLDER_LOADING_TEXT}")
         elif state is not None and state.get("folder_preview_active"):
             text = f"云端大小：{frame}"
-            state["size_summary_text"] = text
             self.folder_size_summary_var.set(text)
         else:
             self._folder_loading_job = None
@@ -2792,8 +2790,6 @@ class BackupApp:
         state["size_scan_started"] = False
         state["size_scan_complete"] = False
         state["folder_preview_active"] = preview_sizes
-        state["size_summary_text"] = FOLDER_SIZE_IDLE_TEXT
-        self._refresh_folder_size_summary(state)
         state["snapshot"] = snapshot
         self.log.info("账户 %s：已加载 %d 个邮箱文件夹", account_display(account), len(names))
         if account_id == self._selected_account_id:
@@ -3095,7 +3091,7 @@ class BackupApp:
         """汇总已勾选文件夹的云端大小与可用时的待备份大小。"""
         rows = [row for row in state["folder_rows"] if row["var"].get()]
         if not state["folder_rows"] or not state.get("size_scan_started"):
-            return FOLDER_SIZE_IDLE_TEXT
+            return ""
         if not rows:
             return "未选择邮箱文件夹"
         statuses = [row.get("size_status") for row in rows]
@@ -3108,7 +3104,7 @@ class BackupApp:
             if incomplete:
                 remote += "（统计不完整）"
         else:
-            remote = "云端大小未知（统计不完整）" if incomplete else FOLDER_SIZE_IDLE_TEXT
+            remote = "云端大小未知（统计不完整）"
 
         pending_statuses = [row.get("pending_size_status") for row in rows]
         pending_rows = [row for row in rows if row.get("pending_size_status") == "known"]
@@ -3128,17 +3124,14 @@ class BackupApp:
         return f"{remote}；{pending}"
 
     def _refresh_folder_size_summary(self, state: dict | None = None) -> None:
-        """同步一个账户的大小汇总，并仅在该账户可见时更新控件。"""
+        """按当前选中账户的状态显示大小汇总。"""
         if state is None:
             state = self._visible_state()
         if state is None:
-            self.folder_size_summary_var.set(FOLDER_SIZE_IDLE_TEXT)
-            return
-        text = self._folder_size_summary_text(state)
-        display_text = FOLDER_SIZE_LOADING_TEXT if state.get("folder_preview_active") else text
-        state["size_summary_text"] = display_text
-        if self._selected_account_id is not None and state is self._states.get(self._selected_account_id):
-            self.folder_size_summary_var.set(display_text)
+            self.folder_size_summary_var.set("")
+        elif self._selected_account_id is not None and state is self._states.get(self._selected_account_id):
+            text = FOLDER_SIZE_LOADING_TEXT if state.get("folder_preview_active") else self._folder_size_summary_text(state)
+            self.folder_size_summary_var.set(text)
 
     def _clear_pending_size_estimates(self, state: dict) -> None:
         """配置改变后丢弃依赖输出格式与备份位置的旧待备份估算。"""
@@ -3527,7 +3520,7 @@ class BackupApp:
             self.folder_canvas.yview_moveto(0)
             self.folder_ph.configure(text=FOLDER_PLACEHOLDER_TEXT)
             self._toggle_hint(self.folder_ph, True)
-            self.folder_size_summary_var.set(FOLDER_SIZE_IDLE_TEXT)
+            self.folder_size_summary_var.set("")
             self._render_messages(None)
             self.server_total = self.pending_total = self.backed_count = 0
             self.progress.configure(maximum=1, value=0)
