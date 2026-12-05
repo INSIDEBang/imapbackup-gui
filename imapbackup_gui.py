@@ -3142,24 +3142,22 @@ class BackupApp:
 
     def _on_folder_preview_size(self, account_id: str, foldername: str, status: str,
                                 size_bytes: int | None) -> None:
-        """缓存后台云端大小预览结果，整轮扫描完成前不刷新界面。"""
+        """更新后台云端大小预览，只重画当前选中账户的对应行。"""
         state = self._states.get(account_id)
         if (state is None or account_id in self._folder_preview_ignored_ids
                 or status not in {"scanning", "known", "unknown"}):
             return
         if status == "known" and (type(size_bytes) is not int or size_bytes < 0):
             status = "unknown"
-        matched = False
         for row in state["folder_rows"]:
             if row["foldername"] != foldername:
                 continue
-            matched = True
             row["size_status"] = status
             row["size_bytes"] = size_bytes if status == "known" else None
-        if not matched:
-            return
-        # Hold per-folder results until the sweep ends, so the tree appears first and
-        # the estimate labels arrive together instead of changing while the user selects.
+            if account_id == self._selected_account_id:
+                node = self._folder_nodes.get(row["path"])
+                if node is not None:
+                    self._render_folder_node_size(node)
 
     def _on_folder_preview_done(self, account_id: str) -> None:
         """收束后台云端大小预览；备份已开始时不覆盖其扫描状态。"""

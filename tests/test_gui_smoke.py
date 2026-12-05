@@ -3661,10 +3661,14 @@ def test_folder_load_previews_remote_sizes_for_all_folders_before_backup(app, mo
         assert app.folder_loading.winfo_manager() == ""
         assert len(app.folder_rows) == 3
         assert not is_disabled(app.start_btn)  # 清单已到即可选择并开始备份
+        expected_labels = {"scanning": "统计中…", "known": f"约 {g.core.pretty_byte_count(4096)}",
+                           "unknown": "大小未知"}
         for event in events[loaded + 1:]:
             app._handle_event(event)
             if event[0] == "folder_preview_size":
-                assert app._folder_nodes[("Archive",)]["size_label"].cget("text") == ""
+                _, _, foldername, status, _ = event
+                label = app._folder_nodes[(foldername,)]["size_label"]
+                assert label.cget("text") == expected_labels[status]
                 assert app.folder_size_summary.cget("text") == g.FOLDER_SIZE_LOADING_TEXT
         assert account["id"] not in app._loading_folder_ids
         assert not is_disabled(app.start_btn)
